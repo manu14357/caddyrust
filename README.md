@@ -183,9 +183,14 @@ cargo build --release --no-default-features --features render
 cargo doc --open
 ```
 
-The tests in `tests/` run from a plain checkout: `cargo test --features render --test round_trip`.
-For the browser, add `--target wasm32-unknown-unknown`. The unit tests in `src/`
-need fixture drawings that are not part of this repository.
+For the browser, add `--target wasm32-unknown-unknown`.
+
+```bash
+cargo test --features render --test round_trip
+```
+
+This writes, reads and displays a small drawing in every version from R13 on. The unit tests
+in `src/` need fixture drawings that are not part of this repository.
 
 ## License
 
