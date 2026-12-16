@@ -1,0 +1,26 @@
+name: CI
+
+# Runs on pull requests, and from release.yml for every push to main.
+on:
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown && rustup default stable
+      # The unit tests in src/ need fixture drawings that are not in this repository.
+      - name: Tests
+        run: cargo test --features render --test round_trip
+      - name: Documentation examples
+        run: cargo test --features render --doc
+      - name: Builds for WebAssembly
+        run: cargo check --target wasm32-unknown-unknown --no-default-features --features render
