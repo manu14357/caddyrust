@@ -339,12 +339,7 @@ impl Scene {
             }
             for point in &stroke.points {
                 any = true;
-                min.x = min.x.min(point.x);
-                min.y = min.y.min(point.y);
-                min.z = min.z.min(point.z);
-                max.x = max.x.max(point.x);
-                max.y = max.y.max(point.y);
-                max.z = max.z.max(point.z);
+                include(&mut min, &mut max, *point);
             }
             // Without chord samples (`CompileOptions::curve_samples`) the
             // points are only the ends of the curves: the analytic bounds
@@ -530,12 +525,19 @@ impl Scene {
 }
 
 fn include(min: &mut Vector3, max: &mut Vector3, point: Vector3) {
-    min.x = min.x.min(point.x);
-    min.y = min.y.min(point.y);
-    min.z = min.z.min(point.z);
-    max.x = max.x.max(point.x);
-    max.y = max.y.max(point.y);
-    max.z = max.z.max(point.z);
+    let widen = |min: &mut f64, max: &mut f64, value: f64| {
+        // Comparisons rather than `f64::min`: they ignore a NaN the same way
+        // and are one instruction on every target.
+        if value < *min {
+            *min = value;
+        }
+        if value > *max {
+            *max = value;
+        }
+    };
+    widen(&mut min.x, &mut max.x, point.x);
+    widen(&mut min.y, &mut max.y, point.y);
+    widen(&mut min.z, &mut max.z, point.z);
 }
 
 /// Keep the closest primitive, breaking ties by depth toward the camera.
