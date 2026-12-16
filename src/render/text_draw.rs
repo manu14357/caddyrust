@@ -40,7 +40,7 @@ pub(crate) fn place_label(font: &ShapeFont, label: &GlyphLabel<'_>) -> Vec<Vec<V
             .glyph_by_name(label.text)
             .filter(|_| !font.contains_number(number) && !label.text.is_empty())
             .unwrap_or_else(|| font.glyph(number));
-        push_strokes(&mut local, &strokes, cursor, width_factor);
+        push_strokes(&mut local, strokes, cursor, width_factor);
         cursor += advance * width_factor;
     } else {
         for ch in label.text.chars() {
@@ -48,7 +48,7 @@ pub(crate) fn place_label(font: &ShapeFont, label: &GlyphLabel<'_>) -> Vec<Vec<V
                 continue;
             }
             let (strokes, advance) = font.glyph_for_char(ch);
-            push_strokes(&mut local, &strokes, cursor, width_factor);
+            push_strokes(&mut local, strokes, cursor, width_factor);
             cursor += advance * width_factor;
         }
     }
@@ -77,6 +77,7 @@ pub(crate) fn place_label(font: &ShapeFont, label: &GlyphLabel<'_>) -> Vec<Vec<V
     let basis = Matrix3::arbitrary_axis(label.normal);
     let rotation = Matrix3::rotation_z(label.rotation);
     let oblique = label.oblique.tan();
+    let upright = basis == Matrix3::identity();
     local
         .into_iter()
         .map(|stroke| {
@@ -92,7 +93,8 @@ pub(crate) fn place_label(font: &ShapeFont, label: &GlyphLabel<'_>) -> Vec<Vec<V
                         y = -y;
                     }
                     x += y * oblique;
-                    anchor + basis * (rotation * Vector3::new(x * unit, y * unit, 0.0))
+                    let turned = rotation * Vector3::new(x * unit, y * unit, 0.0);
+                    anchor + if upright { turned } else { basis * turned }
                 })
                 .collect()
         })

@@ -5,21 +5,26 @@
 //! This module does not synthesize glyphs of its own, and a missing shape
 //! file stays missing so linetype shapes are not replaced with letters.
 
-use std::collections::HashMap;
 use std::path::Path;
+use std::sync::{Arc, OnceLock};
+
+use foldhash::{HashMap, HashMapExt};
 
 use crate::types::Vector2;
 
 #[derive(Clone, Debug)]
 pub(crate) struct ShapeFont {
     above: f64,
-    shapes: HashMap<u16, ShapeDef>,
-    names: HashMap<String, u16>,
+    /// Shared, so the copies of one font also share the shapes drawn so far.
+    shapes: Arc<HashMap<u16, ShapeDef>>,
+    names: Arc<HashMap<String, u16>>,
 }
 
 #[derive(Clone, Debug)]
 struct ShapeDef {
     codes: Vec<i16>,
+    /// The interpreted shape: a text uses the same few letters many times.
+    drawn: OnceLock<(Vec<Vec<Vector2>>, f64)>,
 }
 
 #[derive(Clone, Copy)]
@@ -57,18 +62,19 @@ impl ShapeFont {
         self.shapes.contains_key(&number)
     }
 
-    pub(crate) fn glyph(&self, number: u16) -> (Vec<Vec<Vector2>>, f64) {
+    pub(crate) fn glyph(&self, number: u16) -> (&[Vec<Vector2>], f64) {
         let Some(shape) = self.shapes.get(&number) else {
-            return (Vec::new(), self.above() * 0.6);
+            return (&[], self.above() * 0.6);
         };
-        interpret(self, &shape.codes, 0)
+        let (strokes, advance) = shape.drawn.get_or_init(|| interpret(self, &shape.codes, 0));
+        (strokes, *advance)
     }
 
-    pub(crate) fn glyph_for_char(&self, ch: char) -> (Vec<Vec<Vector2>>, f64) {
+    pub(crate) fn glyph_for_char(&self, ch: char) -> (&[Vec<Vector2>], f64) {
         self.glyph(ch as u16)
     }
 
-    pub(crate) fn glyph_by_name(&self, name: &str) -> Option<(Vec<Vec<Vector2>>, f64)> {
+    pub(crate) fn glyph_by_name(&self, name: &str) -> Option<(&[Vec<Vector2>], f64)> {
         let number = self.names.get(&name.to_ascii_uppercase()).copied()?;
         Some(self.glyph(number))
     }
@@ -96,6 +102,7 @@ fn parse_shp(text: &str) -> Option<ShapeFont> {
             number,
             ShapeDef {
                 codes: std::mem::take(codes),
+                drawn: OnceLock::new(),
             },
         );
     };
@@ -125,8 +132,8 @@ fn parse_shp(text: &str) -> Option<ShapeFont> {
         .max(1) as f64;
     Some(ShapeFont {
         above,
-        shapes,
-        names,
+        shapes: Arc::new(shapes),
+        names: Arc::new(names),
     })
 }
 
@@ -188,7 +195,13 @@ pub(super) fn parse_shx(data: &[u8]) -> Option<ShapeFont> {
         if !name.is_empty() {
             names.insert(name.to_ascii_uppercase(), number);
         }
-        shapes.insert(number, ShapeDef { codes });
+        shapes.insert(
+            number,
+            ShapeDef {
+                codes,
+                drawn: OnceLock::new(),
+            },
+        );
     }
     let above = shapes
         .get(&0)
@@ -197,8 +210,8 @@ pub(super) fn parse_shx(data: &[u8]) -> Option<ShapeFont> {
         .max(1) as f64;
     Some(ShapeFont {
         above,
-        shapes,
-        names,
+        shapes: Arc::new(shapes),
+        names: Arc::new(names),
     })
 }
 
