@@ -80,6 +80,10 @@ proptest = "1.4"
 serde_json = { version = "1", features = ["float_roundtrip"] }
 winit = "0.30"
 
+[[example]]
+name = "open_bench"
+required-features = ["render"]
+
 [profile.release]
 opt-level = 3
 lto = true
