@@ -799,6 +799,8 @@ pub struct DwgDocumentBuilder {
     failsafe: bool,
     /// See [`crate::DwgReadOptions::skip_roundtrip_data`].
     skip_roundtrip_data: bool,
+    /// See [`crate::DwgReadOptions::for_display`].
+    for_display: bool,
     /// Notifications collected during building.
     notifications: NotificationCollection,
     /// Shared with `DwgReader`; reports the object-build portion of the
@@ -834,6 +836,7 @@ impl DwgDocumentBuilder {
             obj_reader,
             failsafe: false,
             skip_roundtrip_data: false,
+            for_display: false,
             notifications: NotificationCollection::new(),
             progress: None,
         }
@@ -851,6 +854,12 @@ impl DwgDocumentBuilder {
     /// (see [`crate::DwgReadOptions::skip_roundtrip_data`]).
     pub fn set_skip_roundtrip_data(&mut self, skip: bool) {
         self.skip_roundtrip_data = skip;
+    }
+
+    /// Leave out what is not drawn
+    /// (see [`crate::DwgReadOptions::for_display`]).
+    pub fn set_for_display(&mut self, for_display: bool) {
+        self.for_display = for_display;
     }
 
     pub fn set_progress_callback(&mut self, progress: std::sync::Arc<dyn Fn(u16) + Send + Sync>) {
@@ -2323,7 +2332,10 @@ impl DwgDocumentBuilder {
         // LIGHT with has_photometric_data=false still consumes its presence bit.
         let mut variable_entries: Vec<(String, u64)> = Vec::new();
         let mut variable_values: HashMap<u64, String> = HashMap::new();
-        for &(_, offset, _, type_code) in &pass2_records {
+        let has_lights = pass2_records
+            .iter()
+            .any(|(_, _, _, type_code)| *type_code == OBJ_LIGHT);
+        for &(_, offset, _, type_code) in pass2_records.iter().filter(|_| has_lights) {
             if type_code != OBJ_DICTIONARY && type_code != OBJ_DICTIONARYVAR {
                 continue;
             }
@@ -2363,8 +2375,12 @@ impl DwgDocumentBuilder {
                     .is_some_and(|value| value.trim() == "2")
         });
         document.reserve_loaded_entities(pass2_records.len());
-        // Pass 2 also contains graphical entities. Reserve non-entity storage
-        // from decoded object batches below, rather than from all record handles.
+        document.objects.reserve(
+            pass2_records
+                .iter()
+                .filter(|(_, _, _, type_code)| !is_entity_type(*type_code))
+                .count(),
+        );
 
         let source_version = document.version;
         let model_space_block_handle = document.header.model_space_block_handle;
@@ -3461,7 +3477,9 @@ impl DwgDocumentBuilder {
                                 let Some(name) = app_name_by_handle.get(app_handle) else {
                                     return None;
                                 };
-                                if xd.get_record(name).is_some() {
+                                if xd.get_record(name).is_some()
+                                    || (self.for_display && !name.eq_ignore_ascii_case("ACAD"))
+                                {
                                     return None;
                                 }
                                 crate::io::dwg::eed_codec::decode_values(bytes, wide, |h| {
@@ -3476,6 +3494,10 @@ impl DwgDocumentBuilder {
                             })
                             .collect()
                     };
+                    if self.for_display && !entity.common().extended_data.raw_dwg_eed.is_empty() {
+                        let common = std::sync::Arc::make_mut(entity).common_mut();
+                        common.extended_data.raw_dwg_eed = Vec::new();
+                    }
                     if !records.is_empty() {
                         let xd = &mut std::sync::Arc::make_mut(entity).common_mut().extended_data;
                         if self.skip_roundtrip_data {
@@ -3519,7 +3541,9 @@ impl DwgDocumentBuilder {
                 // Objects keep their EED in `eed_by_handle`; decode it the
                 // same way so the DXF writer can write it after the object.
                 let mut object_xdata = std::collections::HashMap::new();
-                for (handle, blocks) in &document.eed_by_handle {
+                for (handle, blocks) in
+                    document.eed_by_handle.iter().filter(|_| !self.for_display)
+                {
                     match document.objects.get(handle) {
                         // FIELD decodes its XDATA onto `Field::xdata` itself.
                         Some(crate::objects::ObjectType::Field(_)) => continue,

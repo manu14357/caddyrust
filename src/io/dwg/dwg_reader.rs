@@ -357,6 +357,12 @@ pub struct DwgReadOptions {
     /// byte for byte.
     #[cfg_attr(feature = "serde", serde(default))]
     pub skip_roundtrip_data: bool,
+    /// When `true`, leave out what only matters for editing or saving the
+    /// drawing: the bytes of [`Self::skip_roundtrip_data`], the XDATA of
+    /// applications other than `ACAD` on entities, and the XDATA of objects.
+    /// What [`crate::render::compile`] draws is the same.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub for_display: bool,
 }
 
 impl Default for DwgReadOptions {
@@ -370,6 +376,7 @@ impl Default for DwgReadOptions {
             password: None,
             defer_solid_reference_point: false,
             skip_roundtrip_data: false,
+            for_display: false,
         }
     }
 }
@@ -434,6 +441,16 @@ impl DwgReadOptions {
     pub fn without_roundtrip_data(mut self) -> Self {
         self.skip_roundtrip_data = true;
         self
+    }
+
+    /// Options for a viewer that never saves the drawing
+    /// (see [`Self::for_display`]).
+    pub fn display() -> Self {
+        Self {
+            skip_roundtrip_data: true,
+            for_display: true,
+            ..Self::default()
+        }
     }
 
     /// Budget applied while reading MESH entities.
@@ -1656,6 +1673,7 @@ impl<R: Read + Seek> DwgReader<R> {
                         let mut builder = crate::io::dwg::dwg_document_builder::DwgDocumentBuilder::new(obj_reader);
                         builder.set_failsafe(failsafe);
                         builder.set_skip_roundtrip_data(self.options.skip_roundtrip_data);
+                        builder.set_for_display(self.options.for_display);
                         if let Some(progress) = &self.progress {
                             builder.set_progress_callback(progress.clone());
                         }
