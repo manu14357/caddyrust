@@ -275,8 +275,18 @@ pub(crate) fn nurbs_points(
             [c.x * w, c.y * w, c.z * w, w]
         })
         .collect();
-    let eval = |u: f64, k: usize| -> Vector3 {
-        let mut d: Vec<[f64; 4]> = (0..=p).map(|j| hom[j + k - p]).collect();
+    // Working points of the de Boor scheme: on the stack for usual degrees.
+    let mut few = [[0.0; 4]; 8];
+    let mut many = Vec::new();
+    let d: &mut [[f64; 4]] = match few.get_mut(..=p) {
+        Some(d) => d,
+        None => {
+            many.resize(p + 1, [0.0; 4]);
+            &mut many
+        }
+    };
+    let mut eval = |u: f64, k: usize| -> Vector3 {
+        d.copy_from_slice(&hom[k - p..=k]);
         for r in 1..=p {
             for j in (r..=p).rev() {
                 let i = j + k - p;
@@ -294,7 +304,7 @@ pub(crate) fn nurbs_points(
         Vector3::new(d[p][0] / w, d[p][1] / w, d[p][2] / w)
     };
     let segments = segments.max(1);
-    let mut points = Vec::new();
+    let mut points = Vec::with_capacity((n - p) * segments + 1);
     for k in p..n {
         let (u0, u1) = (knots[k], knots[k + 1]);
         if u1 - u0 <= 1e-15 {
