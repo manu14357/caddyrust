@@ -5,7 +5,7 @@ edition = "2021"
 authors = ["Manohar Choppa"]
 description = "Pure Rust library for reading, writing and displaying DWG and DXF drawings."
 license = "MPL-2.0"
-repository = "https://github.com/manu14357/uniview"
+repository = "https://github.com/manu14357/caddyrust"
 publish = false
 readme = "README.md"
 
