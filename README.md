@@ -68,19 +68,23 @@ it. `curves: false` gives polylines only, without the exact curves.
 | Feature | Default | Adds |
 | --- | --- | --- |
 | `parallel` | Yes | Rayon parallelism for native DWG reading and writing |
-| `serde` | No | `Serialize` and `Deserialize` for document types |
-| `import` | No | STL, COLLADA, OBJ, glTF/GLB and FBX importers |
-| `render` | No | Display compiler (`render::compile`); needs no GPU |
-| `gpu` | No | wgpu renderer on top of the display compiler; enables `render` |
-| `export` | No | GLB export of 3D solids and meshes; enables `render` |
+| `serde` | Yes | `Serialize` and `Deserialize` for document types |
+| `import` | Yes | STL, COLLADA, OBJ, glTF/GLB and FBX importers |
+| `render` | Yes | Display compiler (`render::compile`); needs no GPU |
+| `gpu` | Yes | wgpu renderer on top of the display compiler; enables `render` |
+| `export` | Yes | GLB export of 3D solids and meshes; enables `render` |
 
-To run on the calling thread only and leave out Rayon, turn the default features
-off. WebAssembly always runs on one thread.
+All features are on by default. For a smaller and faster build, turn them off and
+name only the ones you need; an empty list reads and writes DWG and DXF.
 
 ```toml
 [dependencies]
-caddyrust = { version = "0.1", default-features = false }
+caddyrust = { version = "0.1", default-features = false, features = ["render"] }
 ```
+
+Without `parallel`, a drawing is read on the calling thread and Rayon is left
+out. That suits a program that already reads many drawings at the same time.
+WebAssembly always runs on one thread.
 
 With `parallel`, DWG reads and writes use the current Rayon pool. To limit the
 number of threads, create a pool once and run the work inside `pool.install`.

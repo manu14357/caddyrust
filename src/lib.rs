@@ -26,24 +26,21 @@
 //! | Feature | Default | Description |
 //! |---------|---------|-------------|
 //! | `parallel` | Yes | Rayon parallelism for native DWG reading and writing. |
-//! | `serde` | No | Enables `serde::Serialize` and `serde::Deserialize` implementations. |
-//! | `import` | No | Enables STL, COLLADA, OBJ, glTF/GLB, and FBX importers. |
-//! | `render` | No | Enables the display compiler (`render`), which has no GPU dependency. |
-//! | `gpu` | No | Adds the wgpu draw path (`Renderer`, `render_rgba`); implies `render`. |
-//! | `export` | No | Enables GLB export of 3D solids and meshes (`io::export`); implies `render`. |
+//! | `serde` | Yes | Enables `serde::Serialize` and `serde::Deserialize` implementations. |
+//! | `import` | Yes | Enables STL, COLLADA, OBJ, glTF/GLB, and FBX importers. |
+//! | `render` | Yes | Enables the display compiler (`render`), which has no GPU dependency. |
+//! | `gpu` | Yes | Adds the wgpu draw path (`Renderer`, `render_rgba`); implies `render`. |
+//! | `export` | Yes | Enables GLB export of 3D solids and meshes (`io::export`); implies `render`. |
+//!
+//! All features are on by default. To build only some of them:
 //!
 //! ```toml
 //! [dependencies]
-//! caddyrust = { path = "../caddyrust", features = ["serde", "import"] }
+//! caddyrust = { version = "0.1", default-features = false, features = ["serde", "import"] }
 //! ```
 //!
-//! Use `default-features = false` to omit the Rayon dependency and run
-//! DWG work sequentially on the calling thread:
-//!
-//! ```toml
-//! [dependencies]
-//! caddyrust = { path = "../caddyrust", default-features = false }
-//! ```
+//! Without `parallel`, the Rayon dependency is left out and DWG work runs
+//! sequentially on the calling thread.
 //!
 //! Cargo features are additive, so another dependency can enable `parallel`.
 //! Applications already disabling default features must explicitly enable
