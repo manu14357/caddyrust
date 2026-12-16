@@ -6,8 +6,13 @@ authors = ["Manohar Choppa"]
 description = "Pure Rust library for reading, writing and displaying DWG and DXF drawings."
 license = "MPL-2.0"
 repository = "https://github.com/manu14357/caddyrust"
-publish = false
 readme = "README.md"
+keywords = ["dwg", "dxf", "cad", "drawing", "wasm"]
+categories = ["parser-implementations", "graphics"]
+exclude = [".github", ".gitattributes", ".gitignore"]
+
+[package.metadata.docs.rs]
+features = ["render", "import", "serde"]
 
 [features]
 default = ["parallel"]

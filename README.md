@@ -24,11 +24,8 @@ natively or in the browser as WebAssembly.
 
 ## Quick start
 
-caddyrust is not on crates.io; add it by path:
-
-```toml
-[dependencies]
-caddyrust = { path = "../caddyrust" }
+```bash
+cargo add caddyrust
 ```
 
 ```rust
@@ -82,7 +79,7 @@ off. WebAssembly always runs on one thread.
 
 ```toml
 [dependencies]
-caddyrust = { path = "../caddyrust", default-features = false }
+caddyrust = { version = "0.1", default-features = false }
 ```
 
 With `parallel`, DWG reads and writes use the current Rayon pool. To limit the
@@ -186,6 +183,7 @@ cargo build --release --no-default-features --features render
 cargo doc --open
 ```
 
+The tests in `tests/` run from a plain checkout: `cargo test --features render --test round_trip`.
 For the browser, add `--target wasm32-unknown-unknown`. The unit tests in `src/`
 need fixture drawings that are not part of this repository.
 
