@@ -32,10 +32,8 @@ whichever = { version = "0.7", default-features = false }
 
 # Error handling
 thiserror = "2"
-anyhow = "1.0"
 
 # Binary parsing
-nom = "7.1"
 memchr = "2"
 byteorder = "1.5"
 
@@ -61,7 +59,6 @@ serde_json = { version = "1", optional = true, features = ["preserve_order", "fl
 
 # Utilities
 bitflags = "2.4"
-once_cell = "1.19"
 web-time = "1"
 
 # Fast number formatting
