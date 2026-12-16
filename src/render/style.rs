@@ -1,6 +1,6 @@
 //! ByLayer, ByBlock, and layer-0 resolution.
 
-use std::collections::HashMap;
+use foldhash::HashMap;
 use std::sync::Arc;
 
 use crate::document::CadDocument;
