@@ -70,18 +70,16 @@ pub(crate) fn ellipse_points(ellipse: &Ellipse) -> Vec<Vector3> {
 }
 
 pub(crate) fn spline_points(spline: &Spline) -> Vec<Vector3> {
-    let lines = crate::entities::EntityType::Spline(spline.clone()).flatten();
-    let mut points = Vec::new();
-    for entity in lines {
-        if let crate::entities::EntityType::Line(line) = entity {
-            if points
-                .last()
-                .is_none_or(|last: &Vector3| (*last - line.start).length_squared() > 1e-18)
-            {
-                points.push(line.start);
-            }
-            points.push(line.end);
+    let samples = crate::entities::explode::spline_points(spline);
+    let mut points: Vec<Vector3> = Vec::with_capacity(samples.len());
+    for pair in samples.windows(2).filter(|pair| pair[0] != pair[1]) {
+        if points
+            .last()
+            .is_none_or(|last| (*last - pair[0]).length_squared() > 1e-18)
+        {
+            points.push(pair[0]);
         }
+        points.push(pair[1]);
     }
     if points.len() < 2 && spline.fit_points.len() >= 2 {
         return spline.fit_points.clone();
@@ -661,10 +659,51 @@ pub(crate) fn sample_curve(curve: &Curve, steps: usize) -> Vec<Vector3> {
                 elliptic_point(*center, *u, *v, t)
             })
             .collect(),
-        Curve::Cubic { .. } => (0..=steps)
-            .map(|step| point_at_fraction(curve, step as f64 / steps as f64))
-            .collect(),
+        Curve::Cubic {
+            p0,
+            p1,
+            p2,
+            p3,
+            weights,
+        } => sample_cubic(&[*p0, *p1, *p2, *p3], weights, steps),
     }
+}
+
+/// `steps + 1` points on a cubic, evenly spaced by arc length.
+///
+/// The lengths of [`LENGTH_STEPS`] chords are tabulated once and inverted for
+/// every sample. Each point is evaluated on the curve itself, so reading the
+/// table linearly between two chords only shifts a sample along the curve.
+fn sample_cubic(points: &[Vector3; 4], weights: &[f64; 4], steps: usize) -> Vec<Vector3> {
+    let mut out = Vec::with_capacity(steps + 1);
+    out.push(cubic_point(points, weights, 0.0));
+    if steps > 1 {
+        let mut reached = [0.0; LENGTH_STEPS + 1];
+        let mut previous = out[0];
+        for index in 1..=LENGTH_STEPS {
+            let point = cubic_point(points, weights, index as f64 / LENGTH_STEPS as f64);
+            reached[index] = reached[index - 1] + (point - previous).length();
+            previous = point;
+        }
+        let total = reached[LENGTH_STEPS];
+        let mut chord = 0;
+        for step in 1..steps {
+            let target = total * step as f64 / steps as f64;
+            while chord + 1 < LENGTH_STEPS && reached[chord + 1] < target {
+                chord += 1;
+            }
+            let span = reached[chord + 1] - reached[chord];
+            let within = if span > 0.0 {
+                ((target - reached[chord]) / span).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let t = (chord as f64 + within) / LENGTH_STEPS as f64;
+            out.push(cubic_point(points, weights, t));
+        }
+    }
+    out.push(cubic_point(points, weights, 1.0));
+    out
 }
 
 /// The start of each curve and the end of the last one: what a stroke keeps
@@ -1175,8 +1214,11 @@ fn bernstein(t: f64) -> [f64; 4] {
     [m * m * m, 3.0 * m * m * t, 3.0 * m * t * t, t * t * t]
 }
 
+/// Chords that stand in for a cubic when its arc length is measured.
+const LENGTH_STEPS: usize = 16;
+
 fn cubic_length(points: &[Vector3; 4], weights: &[f64; 4], t0: f64, t1: f64) -> f64 {
-    let steps = 16;
+    let steps = LENGTH_STEPS;
     let mut acc = 0.0;
     let mut previous = cubic_point(points, weights, t0);
     for step in 1..=steps {
