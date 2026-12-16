@@ -912,11 +912,7 @@ impl DwgBitReader {
                 } else {
                     let byte_count = (char_count as usize) * 2;
                     let bytes = self.read_bytes(byte_count);
-                    let utf16: Vec<u16> = bytes
-                        .chunks_exact(2)
-                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                        .collect();
-                    decode_mif(String::from_utf16_lossy(&utf16).replace('\0', ""))
+                    decode_utf16_text(&bytes)
                 };
                 // Save updated text stream position
                 self.text_stream_pos = self.position_in_bits();
@@ -931,11 +927,7 @@ impl DwgBitReader {
                 }
                 let byte_count = (char_count as usize) * 2;
                 let bytes = self.read_bytes(byte_count);
-                let utf16: Vec<u16> = bytes
-                    .chunks_exact(2)
-                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                    .collect();
-                decode_mif(String::from_utf16_lossy(&utf16).replace('\0', ""))
+                decode_utf16_text(&bytes)
             }
         } else {
             self.read_legacy_text()
@@ -1289,10 +1281,21 @@ impl DwgBitReader {
         }
 
         let shift = 8 - self.bit_shift;
-        for i in 0..available {
+        // Eight bytes at a time: every byte moves down by `shift` and takes
+        // its top bits from the byte before it.
+        let mut words = arr[..available].chunks_exact_mut(8);
+        for word in &mut words {
+            let mut bytes = [0u8; 8];
+            bytes.copy_from_slice(word);
+            let value = u64::from_be_bytes(bytes);
+            let carry = (self.last_byte as u64) << (56 + self.bit_shift as u32);
+            self.last_byte = bytes[7];
+            word.copy_from_slice(&((value >> shift) | carry).to_be_bytes());
+        }
+        for byte in words.into_remainder() {
             let last_value = (self.last_byte as u32) << self.bit_shift;
-            self.last_byte = arr[i];
-            arr[i] = (last_value | ((self.last_byte as u32) >> shift)) as u8;
+            self.last_byte = *byte;
+            *byte = (last_value | ((self.last_byte as u32) >> shift)) as u8;
         }
     }
 
@@ -1616,6 +1619,18 @@ mod tests {
 
 /// R2007+ text is UTF-16 and holds every character, so a `\U+XXXX` in it is
 /// content; only the `\M+` double-byte escapes are transport.
+/// Little-endian UTF-16 text of a record, without NULs.
+fn decode_utf16_text(bytes: &[u8]) -> String {
+    if bytes.chunks_exact(2).all(|unit| unit[1] == 0 && unit[0].is_ascii() && unit[0] != 0) {
+        return decode_mif(bytes.chunks_exact(2).map(|unit| unit[0] as char).collect());
+    }
+    let utf16: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|unit| u16::from_le_bytes([unit[0], unit[1]]))
+        .collect();
+    decode_mif(String::from_utf16_lossy(&utf16).replace('\0', ""))
+}
+
 fn decode_mif(text: String) -> String {
     if text.contains("\\M+") {
         crate::io::dxf::code_page::decode_mif_escapes(&text)
