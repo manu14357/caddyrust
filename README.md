@@ -13,8 +13,8 @@ are private, so they are not part of this repository.
 ### Library
 
 Native release build, one thread, best of several runs; milliseconds. "Previous"
-is the first version in this repository (commit `87f6c85`). Reading
-is the whole DWG file; compiling is model space.
+is the first version in this repository (commit `87f6c85`), "improved" the
+current one. Reading is the whole DWG file; compiling is model space.
 
 | File size | Drawings | Read, median: previous → improved | Compile, median: previous → improved | Both, sum over the drawings |
 | --- | ---: | ---: | ---: | ---: |
@@ -30,10 +30,10 @@ In all, reading is 1.2 times as fast (3,181 → 2,637 ms) and compiling 8.2 time
 solids, which no longer have their faces meshed when only their edges are
 drawn; for a drawing without solids expect up to about twice the speed.
 
-Both versions compile for a 2D viewer. the improved one uses two options that the
-previous one did not have: `DwgReadOptions::display()`, which skips data only needed to save
-the file again, and `CompileOptions::curves: false`, which leaves out exact
-curves next to the polylines.
+Both versions compile for a 2D viewer. The improved one uses two options that
+the previous one did not have: `DwgReadOptions::display()`, which skips data only
+needed to save the file again, and `CompileOptions::curves: false`, which leaves
+out exact curves next to the polylines.
 
 To run it on your own drawings:
 
@@ -47,7 +47,7 @@ From picking a file to seeing it in UniView, in Chromium with a GPU, with the
 page open for 1.5 seconds before the file is picked. This also counts changes
 in UniView itself: the engine now loads and warms up before a file is picked.
 
-| Drawing | First file: before → now | Later files: before → now |
+| Drawing | First file: previous → improved | Later files: previous → improved |
 | --- | ---: | ---: |
 | 0.1 to 0.7 MB (8 drawings) | 264–334 → 57–86 ms | 59–110 → 41–68 ms |
 | 1 MB | 441 → 139 ms | 163 → 112 ms |
