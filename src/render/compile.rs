@@ -1,6 +1,8 @@
 //! Walk a drawing into a [`Scene`](super::Scene).
 
-use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use crate::document::CadDocument;
 use crate::entities::{EntityType, Insert, LwPolyline, Text};
@@ -65,7 +67,8 @@ pub(crate) fn compile(doc: &CadDocument, options: &CompileOptions) -> Scene {
         chord_tolerance: options.chord_tolerance,
         include_hidden_layers: options.include_hidden_layers,
         linetypes: options.linetypes,
-        curve_samples: options.curve_samples,
+        curve_samples: options.curve_samples || !options.curves,
+        curves: options.curves,
         active_transform: Transform::identity(),
         budget: options.max_vertices.map(VertexBudget::new),
         model_bounds: Vec::new(),
@@ -76,6 +79,7 @@ pub(crate) fn compile(doc: &CadDocument, options: &CompileOptions) -> Scene {
         current_viewport: None,
         template_viewports: if sheet { template_viewports(doc, &block) } else { HashSet::new() },
         styles: StyleCache::default(),
+        draw_order: HashMap::new(),
         linetype_mode: options.linetype_mode,
         patterns: PatternTable::default(),
         order: 0,
@@ -298,6 +302,8 @@ struct Compiler<'a> {
     linetypes: Option<bool>,
     /// [`CompileOptions::curve_samples`](super::CompileOptions::curve_samples).
     curve_samples: bool,
+    /// [`CompileOptions::curves`](super::CompileOptions::curves).
+    curves: bool,
     /// Handle of the viewport whose model view is being drawn.
     current_viewport: Option<Handle>,
     /// Template viewports of the drawing views of the sheet: drawn by
@@ -305,6 +311,8 @@ struct Compiler<'a> {
     template_viewports: HashSet<Handle>,
     /// Resolved styles shared by the primitives that use them.
     styles: StyleCache,
+    /// See [`Self::ordered_handles`].
+    draw_order: HashMap<*const crate::tables::BlockRecord, Arc<[Handle]>>,
     /// [`CompileOptions::linetype_mode`](super::CompileOptions::linetype_mode).
     linetype_mode: super::LinetypeMode,
     /// Patterns of the strokes kept whole, moved to [`Scene::patterns`] at the
@@ -481,7 +489,7 @@ fn lower_file_name(name: &str) -> String {
         .unwrap_or_else(|| name.to_ascii_lowercase())
 }
 
-impl Compiler<'_> {
+impl<'a> Compiler<'a> {
     fn walk_block(
         &mut self,
         name: &str,
@@ -502,7 +510,7 @@ impl Compiler<'_> {
         let handles = self.ordered_handles(record);
         let cull = path.is_empty() && key == "*model_space";
         let top_model = path.is_empty() && key == "*model_space";
-        for handle in handles {
+        for &handle in handles.iter() {
             if cull && self.outside_viewport(handle) {
                 continue;
             }
@@ -693,7 +701,7 @@ impl Compiler<'_> {
         self.measuring = true;
         let saved_block_scale = std::mem::replace(&mut self.block_scale, 1.0);
         self.stack.insert("*model_space".to_string());
-        for handle in handles {
+        for &handle in handles.iter() {
             let Some(entity) = self.doc.get_entity(handle) else {
                 continue;
             };
@@ -1002,10 +1010,7 @@ impl Compiler<'_> {
                     self.emit_dedicated(&frame_points, entity, frame, source.clone());
                 }
                 let mut points = world(transform, spline_points(spline));
-                let mut curves: Vec<Curve> = spline_curves(spline)
-                    .into_iter()
-                    .map(|curve| transform_curve(transform, curve))
-                    .collect();
+                let mut curves = self.analytic(transform, || spline_curves(spline));
                 if spline.flags.closed || spline.cv_frame_visible {
                     if points.len() >= 2 {
                         points.push(points[0]);
@@ -1019,10 +1024,7 @@ impl Compiler<'_> {
                 }
             }
             EntityType::Helix(helix) => {
-                let curves: Vec<Curve> = spline_curves(&helix.spline)
-                    .into_iter()
-                    .map(|curve| transform_curve(transform, curve))
-                    .collect();
+                let curves = self.analytic(transform, || spline_curves(&helix.spline));
                 let points = world(transform, spline_points(&helix.spline));
                 if curves.is_empty() {
                     self.emit_dedicated(&points, entity, frame, source.clone());
@@ -1929,7 +1931,7 @@ impl Compiler<'_> {
             let fill_from = self.scene.fills.len();
             let glyph_from = self.scene.glyphs.len();
             let picture_from = self.scene.pictures.len();
-            for handle in &handles {
+            for handle in handles.iter() {
                 if path.is_empty() && self.child_outside_viewport(insert.common.handle, *handle) {
                     continue;
                 }
@@ -2083,11 +2085,11 @@ impl Compiler<'_> {
         }
     }
 
-    fn effective_label<'a>(
+    fn effective_label<'t>(
         &self,
-        label: &super::text_draw::GlyphLabel<'a>,
+        label: &super::text_draw::GlyphLabel<'t>,
         style_name: &str,
-    ) -> super::text_draw::GlyphLabel<'a> {
+    ) -> super::text_draw::GlyphLabel<'t> {
         let Some(style) = self.doc.text_styles.get(style_name) else {
             return super::text_draw::GlyphLabel {
                 text: label.text,
@@ -2403,7 +2405,7 @@ impl Compiler<'_> {
         child_path.push(base.common.handle);
         let handles = self.ordered_handles(record);
         self.stack.insert(key.clone());
-        for handle in &handles {
+        for handle in handles.iter() {
             if let Some(entity) = self.doc.get_entity(*handle) {
                 self.draw(entity, &child, transform, &child_path);
             }
@@ -2503,7 +2505,18 @@ impl Compiler<'_> {
         }
     }
 
-    fn ordered_handles(&self, record: &crate::tables::BlockRecord) -> Vec<crate::types::Handle> {
+    /// The entities of a block in drawing order. A block inserted many times
+    /// is sorted once.
+    fn ordered_handles(&mut self, record: &'a crate::tables::BlockRecord) -> Arc<[Handle]> {
+        if let Some(handles) = self.draw_order.get(&(record as *const _)) {
+            return Arc::clone(handles);
+        }
+        let handles: Arc<[Handle]> = self.sorted_handles(record).into();
+        self.draw_order.insert(record, Arc::clone(&handles));
+        handles
+    }
+
+    fn sorted_handles(&self, record: &crate::tables::BlockRecord) -> Vec<Handle> {
         let handles = record.entity_handles.clone();
         if self.doc.header.sort_entities & (4 | 16) == 0 {
             return handles;
@@ -2725,6 +2738,18 @@ impl Compiler<'_> {
         });
     }
 
+    /// `curves` in world space, or none when the caller of `compile` does not
+    /// want them.
+    fn analytic(&self, transform: &Transform, curves: impl FnOnce() -> Vec<Curve>) -> Vec<Curve> {
+        if !self.curves {
+            return Vec::new();
+        }
+        curves()
+            .into_iter()
+            .map(|curve| transform_curve(transform, curve))
+            .collect()
+    }
+
     fn emit_analytic(
         &mut self,
         curves: &[Curve],
@@ -2733,6 +2758,12 @@ impl Compiler<'_> {
         frame: &Frame,
         source: EntityRef,
     ) {
+        if !self.curves {
+            if samples.len() >= 2 {
+                return self.emit_dedicated(samples, entity, frame, source);
+            }
+            return self.emit_dedicated(&curve_polyline(curves, samples), entity, frame, source);
+        }
         let style = self.styles.share(resolve_style(
             self.doc,
             entity.common(),
@@ -2784,7 +2815,7 @@ impl Compiler<'_> {
         source: EntityRef,
     ) {
         let points = world(transform, lwpolyline_points(poly));
-        if lw_has_bulge(poly) {
+        if lw_has_bulge(poly) && self.curves {
             let curves: Vec<Curve> = lwpolyline_curves(poly)
                 .into_iter()
                 .map(|curve| transform_curve(transform, curve))
@@ -2804,7 +2835,7 @@ impl Compiler<'_> {
         source: EntityRef,
     ) {
         let points = world(transform, polyline2d_points(poly));
-        if polyline2d_has_bulge(poly) {
+        if polyline2d_has_bulge(poly) && self.curves {
             let curves: Vec<Curve> = polyline2d_curves(poly)
                 .into_iter()
                 .map(|curve| transform_curve(transform, curve))
@@ -5369,57 +5400,50 @@ fn child_extents(
     owners: &HashMap<Handle, Handle>,
     bounds: &mut ModelBounds,
 ) {
-    each_extent_point(scene, |source, point| {
+    each_extent(scene, |source, low, high| {
         if source.insert_path.first() != Some(&top) {
             return;
         }
         let entry = bounds
             .entry((top, child_of(source, owners)))
-            .or_insert((point, point));
-        entry.0 = Vector3::new(
-            entry.0.x.min(point.x),
-            entry.0.y.min(point.y),
-            entry.0.z.min(point.z),
-        );
-        entry.1 = Vector3::new(
-            entry.1.x.max(point.x),
-            entry.1.y.max(point.y),
-            entry.1.z.max(point.z),
-        );
+            .or_insert((low, high));
+        entry.0 = component_min(entry.0, low);
+        entry.1 = component_max(entry.1, high);
     });
 }
 
-/// Every point that bounds what `scene` draws, with its source: stroke
-/// samples and the analytic bounds of their curves (a sample can miss an
-/// arc's extremum), fill triangles and the bounds of analytic surfaces, and
-/// glyph boxes.
-fn each_extent_point(scene: &Scene, mut add: impl FnMut(&EntityRef, Vector3)) {
+/// The box of each primitive of `scene`, with its source: stroke samples and
+/// the analytic bounds of their curves (a sample can miss an arc's extremum),
+/// fill triangles and the bounds of analytic surfaces, and glyph boxes.
+fn each_extent(scene: &Scene, mut add: impl FnMut(&EntityRef, Vector3, Vector3)) {
+    let mut add_points = |source: &EntityRef, points: &[Vector3]| {
+        if let Some(&first) = points.first() {
+            let (low, high) = points.iter().fold((first, first), |(low, high), point| {
+                (component_min(low, *point), component_max(high, *point))
+            });
+            add(source, low, high);
+        }
+    };
     for stroke in &scene.strokes {
-        stroke.points.iter().for_each(|p| add(&stroke.source, *p));
+        add_points(&stroke.source, &stroke.points);
         for curve in &stroke.curves {
             let (low, high) = curve_extent(curve);
-            add(&stroke.source, low);
-            add(&stroke.source, high);
+            add_points(&stroke.source, &[low, high]);
         }
     }
     for fill in &scene.fills {
-        fill.triangles.iter().for_each(|p| add(&fill.source, *p));
+        add_points(&fill.source, &fill.triangles);
         if let Some(surface) = &fill.analytic {
             let (low, high) = surface_extent(surface);
-            add(&fill.source, low);
-            add(&fill.source, high);
+            add_points(&fill.source, &[low, high]);
         }
     }
     for picture in &scene.pictures {
-        picture
-            .triangles
-            .iter()
-            .for_each(|p| add(&picture.source, *p));
+        add_points(&picture.source, &picture.triangles);
     }
     for glyph in &scene.glyphs {
         if let Some((min, max)) = glyph_extent(glyph) {
-            add(&glyph.source, min);
-            add(&glyph.source, max);
+            add_points(&glyph.source, &[min, max]);
         }
     }
 }
@@ -5499,13 +5523,13 @@ fn glyph_extent(glyph: &super::scene::GlyphRun) -> Option<(Vector3, Vector3)> {
 }
 
 /// Extents of everything `scene` holds, glyphs by their estimated box (see
-/// [`each_extent_point`]).
+/// [`each_extent`]).
 fn scene_extent(scene: &Scene) -> Option<(Vector3, Vector3)> {
     let mut min = Vector3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
     let mut max = Vector3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-    each_extent_point(scene, |_, point| {
-        min = component_min(min, point);
-        max = component_max(max, point);
+    each_extent(scene, |_, low, high| {
+        min = component_min(min, low);
+        max = component_max(max, high);
     });
     (min.x <= max.x).then_some((min, max))
 }
@@ -6079,21 +6103,26 @@ fn clip_recent_geometry(
             }
             continue;
         }
-        for pair in stroke.points.windows(2) {
-            if let Some((start, end)) = super::clip::clip_segment(pair[0], pair[1], polygon) {
-                scene.strokes.push(Stroke {
-                    points: vec![start, end],
-                    closed: false,
-                    dot: stroke.dot,
-                    style: stroke.style.clone(),
-                    source: stroke.source.clone(),
-                    path: stroke.path,
-                    curves: Vec::new(),
-                    pattern: None,
-                    order: stroke.order,
-                });
-            }
+        if super::clip::all_inside(&stroke.points, polygon) {
+            scene.strokes.push(Stroke {
+                closed: false,
+                ..stroke
+            });
+            continue;
         }
+        super::clip::clip_polyline(&stroke.points, polygon, |points, _| {
+            scene.strokes.push(Stroke {
+                points,
+                closed: false,
+                dot: false,
+                style: stroke.style.clone(),
+                source: stroke.source.clone(),
+                path: stroke.path,
+                curves: Vec::new(),
+                pattern: None,
+                order: stroke.order,
+            });
+        });
     }
     for fill in &mut scene.fills[fill_from..] {
         let mut triangles = Vec::new();
@@ -6211,16 +6240,9 @@ fn clip_patterned_stroke(
         }
         return;
     }
-    let mut origin = 0.0;
-    for pair in stroke.points.windows(2) {
-        if let Some((start, end)) = super::clip::clip_segment(pair[0], pair[1], polygon) {
-            let offset = origin + (start - pair[0]).length();
-            scene
-                .strokes
-                .push(piece(vec![start, end], Vec::new(), offset));
-        }
-        origin += (pair[1] - pair[0]).length();
-    }
+    super::clip::clip_polyline(&stroke.points, polygon, |points, offset| {
+        scene.strokes.push(piece(points, Vec::new(), offset));
+    });
 }
 
 fn clip_picture_triangle(

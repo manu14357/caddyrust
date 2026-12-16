@@ -188,6 +188,13 @@ pub struct CompileOptions {
     /// [`curve_bounds`]. [`Self::max_vertices`] and [`Scene::dash_vertices`]
     /// count stroke points, so they count fewer vertices with `false`.
     pub curve_samples: bool,
+    /// Keep the analytic geometry of curved strokes in [`Stroke::curves`].
+    ///
+    /// `true` is the default. A renderer that only draws [`Stroke::points`]
+    /// can ask for `false`: every stroke is then a plain polyline with its
+    /// chord samples (whatever [`Self::curve_samples`] says), the curves are
+    /// never built, and a viewport clips the polylines, which is much faster.
+    pub curves: bool,
     /// Cut the dashes into strokes (the default), or keep each patterned
     /// curve whole with a description of its pattern ([`LinetypeMode`]).
     pub linetype_mode: LinetypeMode,
@@ -212,6 +219,7 @@ impl Default for CompileOptions {
             max_vertices: None,
             linetypes: None,
             curve_samples: true,
+            curves: true,
             linetype_mode: LinetypeMode::Cut,
         }
     }

@@ -44,6 +44,39 @@ pub(crate) fn clip_segment(
     }
 }
 
+/// The parts of the polyline `points` inside `polygon`, each with the distance
+/// along the polyline it starts at. Segments that touch stay in one part.
+pub(crate) fn clip_polyline(
+    points: &[Vector3],
+    polygon: &[Vector2],
+    mut emit: impl FnMut(Vec<Vector3>, f64),
+) {
+    let mut part: Vec<Vector3> = Vec::new();
+    let mut part_offset = 0.0;
+    let mut origin = 0.0;
+    for pair in points.windows(2) {
+        if let Some((start, end)) = clip_segment(pair[0], pair[1], polygon) {
+            if part.last() != Some(&start) {
+                if !part.is_empty() {
+                    emit(std::mem::take(&mut part), part_offset);
+                }
+                part.push(start);
+                part_offset = origin + (start - pair[0]).length();
+            }
+            part.push(end);
+        }
+        origin += (pair[1] - pair[0]).length();
+    }
+    if !part.is_empty() {
+        emit(part, part_offset);
+    }
+}
+
+/// Whether clipping `points` to `polygon` would change nothing.
+pub(crate) fn all_inside(points: &[Vector3], polygon: &[Vector2]) -> bool {
+    points.iter().all(|point| point_inside(*point, polygon))
+}
+
 pub(crate) fn clip_polygon(subject: &[Vector3], polygon: &[Vector2]) -> Vec<Vector3> {
     if polygon.len() < 3 || subject.len() < 3 {
         return subject.to_vec();
