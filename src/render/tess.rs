@@ -1455,7 +1455,7 @@ fn triangulate_parameters(
     let mut sources = Vec::new();
     let mut flat = Vec::new();
     let mut holes = Vec::new();
-    let mut boundary_edges = std::collections::HashSet::new();
+    let mut boundary_edges = EdgeSet::default();
     let mut ring_ranges = Vec::new();
     for index in std::iter::once(outer).chain((0..loops.len()).filter(|&index| index != outer)) {
         let ring = &loops[index];
@@ -1630,7 +1630,7 @@ fn orient_uv_ccw(parameters: &[(f64, f64)], triangles: &mut [[usize; 3]]) {
 fn delaunay_flip_interior(
     parameters: &[(f64, f64)],
     triangles: &mut Vec<[usize; 3]>,
-    boundary_edges: &std::collections::HashSet<(usize, usize)>,
+    boundary_edges: &EdgeSet,
 ) {
     if triangles.len() < 2 {
         return;
@@ -1652,33 +1652,24 @@ fn delaunay_flip_interior(
 
     let max_flips = triangles.len() * 16;
     let mut flips = 0usize;
+    let mut mesh = EdgeMesh::new(triangles, boundary_edges);
     loop {
-        let mut by_edge: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
-        for (ti, tri) in triangles.iter().enumerate() {
-            for s in 0..3 {
-                by_edge
-                    .entry(edge_key(tri[s], tri[(s + 1) % 3]))
-                    .or_default()
-                    .push(ti);
-            }
-        }
         let mut flipped_any = false;
-        let mut keys: Vec<(usize, usize)> = by_edge.keys().copied().collect();
-        keys.sort_unstable();
-        for (u, v) in keys {
+        for position in 0..mesh.order.len() {
             if flips >= max_flips {
                 return;
             }
-            if boundary_edges.contains(&(u, v)) {
+            let id = mesh.order[position] as usize;
+            if !mesh.edges[id].check {
                 continue;
             }
-            let Some(list) = by_edge.get(&(u, v)) else {
+            let edge = &mesh.edges[id];
+            let (u, v) = edge.key;
+            let Some((t1, t2)) = edge.pair() else {
                 continue;
             };
-            if list.len() != 2 {
-                continue;
-            }
-            let (t1, t2) = (list[0], list[1]);
+            // An edge stays settled until a flip changes a triangle beside it.
+            mesh.edges[id].check = false;
             let tri1 = triangles[t1];
             let tri2 = triangles[t2];
             let Some(s1) = (0..3).find(|&s| {
@@ -1691,7 +1682,7 @@ fn delaunay_flip_interior(
                 continue;
             };
             let d = tri2[(s2 + 2) % 3];
-            if c == d || by_edge.get(&edge_key(c, d)).is_some_and(|v| !v.is_empty()) {
+            if c == d {
                 continue;
             }
             let (pa, pb, pc, pd) = (parameters[a], parameters[b], parameters[c], parameters[d]);
@@ -1706,20 +1697,29 @@ fn delaunay_flip_interior(
             if det <= 1e-10 * scale * scale * scale * scale {
                 continue;
             }
-            // Replace t1=[a,b,c], t2=[b,a,d] with [a,d,c] and [b,c,d] (both CCW)
-            for s in 0..3 {
-                if let Some(v) = by_edge.get_mut(&edge_key(tri1[s], tri1[(s + 1) % 3])) {
-                    v.retain(|&x| x != t1);
-                }
-                if let Some(v) = by_edge.get_mut(&edge_key(tri2[s], tri2[(s + 1) % 3])) {
-                    v.retain(|&x| x != t2);
-                }
+            let diagonal = mesh.find(edge_key(c, d));
+            if diagonal.is_some_and(|id| mesh.edges[id].len > 0) {
+                // A flip elsewhere can remove that edge, so look again later.
+                mesh.edges[id].check = true;
+                continue;
             }
+            // Replace t1=[a,b,c], t2=[b,a,d] with [a,d,c] and [b,c,d] (both CCW)
+            let sides1 = mesh.sides[t1];
+            let sides2 = mesh.sides[t2];
+            for s in 0..3 {
+                mesh.edges[sides1[s] as usize].remove(t1 as u32);
+                mesh.edges[sides2[s] as usize].remove(t2 as u32);
+            }
+            let diagonal = diagonal.unwrap_or_else(|| mesh.add(edge_key(c, d), boundary_edges));
+            let (bc, ca) = (sides1[(s1 + 1) % 3], sides1[(s1 + 2) % 3]);
+            let (ad, db) = (sides2[(s2 + 1) % 3], sides2[(s2 + 2) % 3]);
             triangles[t1] = [a, d, c];
             triangles[t2] = [b, c, d];
+            mesh.sides[t1] = [ad, diagonal as u32, ca];
+            mesh.sides[t2] = [bc, diagonal as u32, db];
             for s in 0..3 {
-                by_edge.entry(edge_key(triangles[t1][s], triangles[t1][(s + 1) % 3])).or_default().push(t1);
-                by_edge.entry(edge_key(triangles[t2][s], triangles[t2][(s + 1) % 3])).or_default().push(t2);
+                mesh.attach(mesh.sides[t1][s], t1 as u32);
+                mesh.attach(mesh.sides[t2][s], t2 as u32);
             }
             flips += 1;
             flipped_any = true;
@@ -1727,8 +1727,179 @@ fn delaunay_flip_interior(
         if !flipped_any {
             break;
         }
+        mesh.next_round();
     }
 }
+
+/// An undirected edge and the triangles on it.
+struct MeshEdge {
+    key: (usize, usize),
+    /// The first two triangles; `more` holds the rest of a non-manifold edge.
+    first: [u32; 2],
+    more: Vec<u32>,
+    len: u32,
+    /// A triangle beside the edge changed since the edge was last tested.
+    check: bool,
+    boundary: bool,
+    /// The edge is part of the current round's visiting order.
+    listed: bool,
+}
+
+impl MeshEdge {
+    fn new(key: (usize, usize), boundary: bool) -> Self {
+        Self {
+            key,
+            first: [0; 2],
+            more: Vec::new(),
+            len: 0,
+            check: !boundary,
+            boundary,
+            listed: false,
+        }
+    }
+
+    fn push(&mut self, triangle: u32) {
+        match self.len {
+            0 | 1 => self.first[self.len as usize] = triangle,
+            _ => self.more.push(triangle),
+        }
+        self.len += 1;
+    }
+
+    fn remove(&mut self, triangle: u32) {
+        if self.len <= 2 {
+            let (len, first) = (self.len as usize, self.first);
+            self.len = 0;
+            for &kept in first[..len].iter().filter(|kept| **kept != triangle) {
+                self.push(kept);
+            }
+        } else {
+            let mut all = self.take_all();
+            all.retain(|kept| *kept != triangle);
+            all.into_iter().for_each(|kept| self.push(kept));
+        }
+    }
+
+    fn sort(&mut self) {
+        if self.len == 2 {
+            self.first.sort_unstable();
+        } else if self.len > 2 {
+            let mut all = self.take_all();
+            all.sort_unstable();
+            all.into_iter().for_each(|kept| self.push(kept));
+        }
+    }
+
+    fn take_all(&mut self) -> Vec<u32> {
+        let mut all = self.first.to_vec();
+        all.append(&mut self.more);
+        self.len = 0;
+        all
+    }
+
+    /// Both triangles of an edge that exactly two share.
+    fn pair(&self) -> Option<(usize, usize)> {
+        (self.len == 2).then_some((self.first[0] as usize, self.first[1] as usize))
+    }
+}
+
+/// Triangle adjacency for [`delaunay_flip_interior`], kept up to date across
+/// flips so a round only has to look at the edges around the last changes.
+struct EdgeMesh {
+    edges: Vec<MeshEdge>,
+    /// Edge ids of the sides of each triangle.
+    sides: Vec<[u32; 3]>,
+    /// The edges at the start of the round, by key.
+    order: Vec<u32>,
+    /// Edges `0..sorted` are in key order; later ones are in `added`.
+    sorted: usize,
+    added: foldhash::HashMap<(usize, usize), u32>,
+    touched: Vec<u32>,
+}
+
+impl EdgeMesh {
+    fn new(triangles: &[[usize; 3]], boundary_edges: &EdgeSet) -> Self {
+        let mut uses = Vec::with_capacity(triangles.len() * 3);
+        for (index, triangle) in triangles.iter().enumerate() {
+            for side in 0..3 {
+                let (low, high) = edge_key(triangle[side], triangle[(side + 1) % 3]);
+                uses.push((((low as u64) << 32) | high as u64, (index * 3 + side) as u32));
+            }
+        }
+        uses.sort_unstable();
+        let mut edges: Vec<MeshEdge> = Vec::with_capacity(uses.len() / 2 + 8);
+        let mut sides = vec![[0u32; 3]; triangles.len()];
+        let mut last = None;
+        for (packed, slot) in uses {
+            if last != Some(packed) {
+                let key = ((packed >> 32) as usize, (packed & 0xffff_ffff) as usize);
+                edges.push(MeshEdge::new(key, boundary_edges.contains(&key)));
+                last = Some(packed);
+            }
+            let id = edges.len() - 1;
+            let (triangle, side) = (slot / 3, slot % 3);
+            edges[id].push(triangle);
+            edges[id].listed = true;
+            sides[triangle as usize][side as usize] = id as u32;
+        }
+        Self {
+            order: (0..edges.len() as u32).collect(),
+            sorted: edges.len(),
+            edges,
+            sides,
+            added: Default::default(),
+            touched: Vec::new(),
+        }
+    }
+
+    fn find(&self, key: (usize, usize)) -> Option<usize> {
+        self.edges[..self.sorted]
+            .binary_search_by(|edge| edge.key.cmp(&key))
+            .ok()
+            .or_else(|| self.added.get(&key).map(|id| *id as usize))
+    }
+
+    fn add(&mut self, key: (usize, usize), boundary_edges: &EdgeSet) -> usize {
+        let id = self.edges.len();
+        self.edges.push(MeshEdge::new(key, boundary_edges.contains(&key)));
+        self.added.insert(key, id as u32);
+        id
+    }
+
+    fn attach(&mut self, id: u32, triangle: u32) {
+        let edge = &mut self.edges[id as usize];
+        edge.push(triangle);
+        edge.check = !edge.boundary;
+        self.touched.push(id);
+    }
+
+    /// Bring the visiting order up to date with the flips of the last round.
+    fn next_round(&mut self) {
+        let edges = &mut self.edges;
+        self.order.retain(|id| {
+            let edge = &mut edges[*id as usize];
+            edge.listed = edge.len > 0;
+            edge.listed
+        });
+        let before = self.order.len();
+        for id in self.touched.drain(..) {
+            let edge = &mut edges[id as usize];
+            edge.sort();
+            if !edge.listed && edge.len > 0 {
+                edge.listed = true;
+                self.order.push(id);
+            }
+        }
+        if self.order.len() > before {
+            // Two sorted runs at most: the stable sort merges them.
+            self.order[before..].sort_unstable_by_key(|id| edges[*id as usize].key);
+            self.order.sort_by_key(|id| edges[*id as usize].key);
+        }
+    }
+}
+
+/// Undirected edges, smaller index first.
+type EdgeSet = foldhash::HashSet<(usize, usize)>;
 
 fn edge_key(first: usize, second: usize) -> (usize, usize) {
     if first < second {
