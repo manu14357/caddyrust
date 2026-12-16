@@ -4,6 +4,10 @@ The DWG and DXF library behind UniView's CAD viewer: it reads a drawing and
 compiles model space or a layout into lines, fills and text to draw. Pure Rust,
 built to WebAssembly through `../cad-engine`.
 
+caddyrust is based on an existing open-source library and changed to open
+drawings faster; `git log` lists every change. Please report problems to
+[UniView](https://github.com/manu14357/uniview/issues).
+
 ## Benchmarks
 
 Measured on 16 December 2026 on an Intel Core i7-13620H with Windows 11, over 60
