@@ -1694,7 +1694,7 @@ mod tests {
             if ch != ' ' && ch != '\u{00A0}' {
                 assert!(!strokes.is_empty(), "{ch:?} drew nothing");
             }
-            for stroke in &strokes {
+            for stroke in strokes {
                 assert!(stroke.len() >= 2, "{ch:?}");
                 for point in stroke {
                     assert!(
