@@ -25,6 +25,9 @@ use indexmap::IndexMap;
 /// an ASCII one. So `ölçü` is `ÖLÇÜ`, but the Turkish dotless `ı` stays apart from `I` (AutoCAD
 /// keeps the layers `YAZI` and `Yazı` side by side), and `ß` is not `SS`.
 pub fn normalize_name(name: &str) -> String {
+    if name.is_ascii() {
+        return name.to_ascii_uppercase();
+    }
     name.chars().map(upper_case).collect()
 }
 
@@ -36,6 +39,21 @@ fn upper_case(c: char) -> char {
         (Some(u), None) if c.is_ascii() || !u.is_ascii() => u,
         _ => c,
     }
+}
+
+/// Run `look_up` with the lookup key of `name`, without allocating it when the name is short
+/// and ASCII, as almost all are.
+fn with_key<R>(name: &str, look_up: impl FnOnce(&str) -> R) -> R {
+    let mut buffer = [0u8; 64];
+    if name.len() <= buffer.len() && name.is_ascii() {
+        let key = &mut buffer[..name.len()];
+        key.copy_from_slice(name.as_bytes());
+        key.make_ascii_uppercase();
+        if let Ok(key) = std::str::from_utf8(key) {
+            return look_up(key);
+        }
+    }
+    look_up(&normalize_name(name))
 }
 
 /// Whether a stored lookup key still describes `name`.
@@ -171,12 +189,12 @@ impl<T: TableEntry> Table<T> {
 
     /// Get an entry by name (case-insensitive)
     pub fn get(&self, name: &str) -> Option<&T> {
-        self.entries.get(&normalize_name(name))
+        with_key(name, |key| self.entries.get(key))
     }
 
     /// Get a mutable entry by name (case-insensitive)
     pub fn get_mut(&mut self, name: &str) -> Option<&mut T> {
-        self.entries.get_mut(&normalize_name(name))
+        with_key(name, |key| self.entries.get_mut(key))
     }
 
     /// Remove an entry by name (case-insensitive)
@@ -186,7 +204,7 @@ impl<T: TableEntry> Table<T> {
 
     /// Check if an entry exists (case-insensitive)
     pub fn contains(&self, name: &str) -> bool {
-        self.entries.contains_key(&normalize_name(name))
+        with_key(name, |key| self.entries.contains_key(key))
     }
 
     /// Rename an entry without changing its handle or table position.
