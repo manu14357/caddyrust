@@ -4025,30 +4025,18 @@ fn subdivide(
 fn eval_spline(patch: &SatBSplineSurface, u: f64, v: f64) -> Vector3 {
     let columns = patch.control_count_u.max(1);
     let rows = patch.control_count_v.max(1);
-    let mut curve = Vec::with_capacity(rows);
-    for row in 0..rows {
-        let controls: Vec<[f64; 4]> = (0..columns)
-            .map(|column| {
-                patch
-                    .control_points
-                    .get(row * columns + column)
-                    .copied()
-                    .unwrap_or([0.0, 0.0, 0.0, 1.0])
-            })
-            .collect();
-        curve.push(de_boor_homogeneous(
-            patch.degree_u,
-            &patch.u_knots,
-            &controls,
-            u,
-        ));
-    }
-    cartesian(de_boor_homogeneous(
-        patch.degree_v,
-        &patch.v_knots,
-        &curve,
-        v,
-    ))
+    // Only the rows that act on `v` are evaluated, and of each only the
+    // control points that act on `u`.
+    let row_point = |row: usize| {
+        de_boor_at(patch.degree_u, &patch.u_knots, columns, u, |column| {
+            patch
+                .control_points
+                .get(row * columns + column)
+                .copied()
+                .unwrap_or([0.0, 0.0, 0.0, 1.0])
+        })
+    };
+    cartesian(de_boor_at(patch.degree_v, &patch.v_knots, rows, v, row_point))
 }
 
 fn de_boor(degree: usize, knots: &[f64], control: &[[f64; 4]], parameter: f64) -> Vector3 {
@@ -4061,10 +4049,22 @@ fn de_boor_homogeneous(
     control: &[[f64; 4]],
     parameter: f64,
 ) -> [f64; 4] {
-    if control.is_empty() || knots.len() < 2 {
+    de_boor_at(degree, knots, control.len(), parameter, |index| control[index])
+}
+
+/// [`de_boor_homogeneous`] for `count` control points given by `control`,
+/// which is asked only for the `degree + 1` points of the span.
+fn de_boor_at(
+    degree: usize,
+    knots: &[f64],
+    count: usize,
+    parameter: f64,
+    control: impl Fn(usize) -> [f64; 4],
+) -> [f64; 4] {
+    if count == 0 || knots.len() < 2 {
         return [0.0, 0.0, 0.0, 1.0];
     }
-    let degree = degree.min(control.len().saturating_sub(1));
+    let degree = degree.min(count - 1);
     let domain_start = knots.get(degree).copied().unwrap_or(0.0);
     let domain_end = knots
         .get(knots.len().saturating_sub(degree + 1))
@@ -4072,13 +4072,22 @@ fn de_boor_homogeneous(
         .unwrap_or(domain_start);
     let parameter = parameter.clamp(domain_start.min(domain_end), domain_start.max(domain_end));
     let mut span = degree;
-    while span + 1 < knots.len() && knots[span + 1] <= parameter && span + 1 < control.len() {
+    while span + 1 < knots.len() && knots[span + 1] <= parameter && span + 1 < count {
         span += 1;
     }
-    span = span.min(control.len() - 1).max(degree);
-    let mut work: Vec<[f64; 4]> = (0..=degree)
-        .map(|offset| control[(span - degree + offset).min(control.len() - 1)])
-        .collect();
+    span = span.min(count - 1).max(degree);
+    let mut few = [[0.0; 4]; 8];
+    let mut many = Vec::new();
+    let work = match few.get_mut(..=degree) {
+        Some(work) => work,
+        None => {
+            many.resize(degree + 1, [0.0; 4]);
+            &mut many[..]
+        }
+    };
+    for (offset, point) in work.iter_mut().enumerate() {
+        *point = control((span - degree + offset).min(count - 1));
+    }
     for round in 1..=degree {
         for index in (round..=degree).rev() {
             let knot_index = span - degree + index;
