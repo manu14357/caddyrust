@@ -2909,11 +2909,6 @@ impl<'a> Compiler<'a> {
             self.fallback(entity, frame, source);
             return;
         };
-        let tess = super::tess::tessellate_with_tolerance(&document, self.chord_tolerance);
-        if tess.triangles.is_empty() && tess.edges.is_empty() && tess.edge_curves.is_empty() {
-            self.fallback(entity, frame, source);
-            return;
-        }
         let lighting = self.visual.lighting;
         let face_opacity = self.visual.face_opacity;
         let edges_mode = self.visual.edges;
@@ -2924,6 +2919,28 @@ impl<'a> Compiler<'a> {
             && self.visual.faces == super::visual_style::FaceShading::None;
         let draw_faces =
             !wireframe && (self.visual.faces != super::visual_style::FaceShading::None || occluder);
+        let mut tess = if draw_faces {
+            super::tess::tessellate_with_tolerance(&document, self.chord_tolerance)
+        } else {
+            super::tess::wires(&document, self.chord_tolerance)
+        };
+        let no_wires = tess.edges.is_empty()
+            && tess.edge_curves.is_empty()
+            && tess.isolines.is_empty()
+            && tess.isoline_curves.is_empty();
+        if !draw_faces && no_wires {
+            // Only the faces tell a solid that shows nothing from one that
+            // could not be read.
+            tess = super::tess::tessellate_with_tolerance(&document, self.chord_tolerance);
+        }
+        if tess.triangles.is_empty()
+            && tess.edges.is_empty()
+            && tess.edge_curves.is_empty()
+            && (draw_faces || no_wires)
+        {
+            self.fallback(entity, frame, source);
+            return;
+        }
         let analytic_surface = draw_faces
             .then(|| tess.surface.as_ref())
             .flatten()

@@ -34,6 +34,8 @@ pub(crate) struct Tessellation {
     /// the model has exactly one face and that face is an untrimmed sphere or
     /// torus, so the GPU can replace the triangle fill without losing trims.
     pub surface: Option<super::scene::CurvedSurface>,
+    /// Leave `triangles` and `normals` empty: only edges and isolines are drawn.
+    wires_only: bool,
     /// Number of faces visited. Used to decide whether `surface` covers the mesh.
     face_count: u32,
     /// Triangle index range of each faceted face, in order, and whether its
@@ -56,6 +58,7 @@ impl Tessellation {
             edge_curves: Vec::new(),
             isoline_curves: Vec::new(),
             surface: None,
+            wires_only: false,
             face_count: 0,
             face_ranges: Vec::new(),
             #[cfg(test)]
@@ -175,6 +178,22 @@ pub(crate) fn tessellate_with_tolerance(
     document: &SatDocument,
     tolerance: Option<f64>,
 ) -> Tessellation {
+    tessellate_into(document, tolerance, Tessellation::new())
+}
+
+/// The edges and isolines of `document`, as [`tessellate_with_tolerance`]
+/// finds them, without meshing its faces. Meshing takes most of the time.
+pub(crate) fn wires(document: &SatDocument, tolerance: Option<f64>) -> Tessellation {
+    let mut tess = Tessellation::new();
+    tess.wires_only = true;
+    tessellate_into(document, tolerance, tess)
+}
+
+fn tessellate_into(
+    document: &SatDocument,
+    tolerance: Option<f64>,
+    mut tess: Tessellation,
+) -> Tessellation {
     let mut place = Placement::from_document(document);
     let tolerance = match tolerance {
         Some(value) if value.is_finite() && value > 0.0 => {
@@ -184,7 +203,6 @@ pub(crate) fn tessellate_with_tolerance(
         _ => model_tolerance(document, &place),
     };
     let mut edges = HashMap::<usize, Vec<Vector3>>::new();
-    let mut tess = Tessellation::new();
     for record in &document.records {
         let Some(edge) = crate::entities::acis::SatEdge::from_record(record) else {
             continue;
@@ -577,6 +595,31 @@ fn consistent_face_flips(triangles: &[Vector3], normals: &[Vector3]) -> Vec<bool
     flips
 }
 
+/// Whether a face adds parameter lines of its surface: cones always do, the
+/// other curved surfaces when they are not trimmed.
+fn has_isolines(
+    document: &SatDocument,
+    face: &SatFace<'_>,
+    edges: &HashMap<usize, Vec<Vector3>>,
+) -> bool {
+    let Some(surface) = document.resolve(face.surface()) else {
+        return false;
+    };
+    if SatPlaneSurface::from_record(surface).is_some() {
+        return false;
+    }
+    if let Some(spline) = SatSplineSurface::from_record(surface) {
+        return spline_face_parameters(document, face, edges).is_none()
+            && (spline.bspline(document).is_some() || spline.offset_in(document).is_some());
+    }
+    if SatConeSurface::from_record(surface).is_some() {
+        return true;
+    }
+    face_loops(document, face)
+        .into_iter()
+        .all(|pointer| loop_polyline(document, pointer, edges).is_empty())
+}
+
 fn facet_face(
     document: &SatDocument,
     face: &SatFace<'_>,
@@ -586,6 +629,9 @@ fn facet_face(
     tess: &mut Tessellation,
 ) {
     tess.face_count = tess.face_count.saturating_add(1);
+    if tess.wires_only && !has_isolines(document, face, edges) {
+        return;
+    }
     let loops = face_loops(document, face)
         .into_iter()
         .map(|pointer| loop_polyline(document, pointer, edges))
@@ -2014,6 +2060,10 @@ fn facet_cone(
             apices.push(*point);
         }
     }
+    if tess.wires_only {
+        push_cone_isolines(&frame, &rings, tolerance, tess);
+        return;
+    }
     let flip = sense == Sense::Reversed;
     if rings.len() == 1 && apices.len() == 1 {
         let ring = close_ring(rings[0].clone());
@@ -2398,8 +2448,11 @@ fn facet_sphere(
         tolerance.min(radius * placement_stretch * 0.001)
     };
     let step = chord_step(radius * placement_stretch, tolerance);
-    let columns = (TAU / step).ceil().max(8.0) as usize;
-    let rows = (PI / step).ceil().max(4.0) as usize;
+    let mut columns = (TAU / step).ceil().max(8.0) as usize;
+    let mut rows = (PI / step).ceil().max(4.0) as usize;
+    if tess.wires_only {
+        (columns, rows) = (0, 0);
+    }
     let direction_at = |row: usize, column: usize| -> Vector3 {
         let v = PI * (row as f64 / rows as f64);
         let u = TAU * (column as f64 / columns as f64);
@@ -2708,7 +2761,10 @@ fn facet_torus(
     let minor = (place.point(vec3(torus.center()) + normal * minor) - center).length();
     let flip = sense == Sense::Reversed;
     let columns = (TAU / chord_step(major + minor, tolerance)).ceil().max(8.0) as usize;
-    let rows = (TAU / chord_step(minor, tolerance)).ceil().max(8.0) as usize;
+    let mut rows = (TAU / chord_step(minor, tolerance)).ceil().max(8.0) as usize;
+    if tess.wires_only {
+        rows = 0;
+    }
     let point_at = |row: usize, column: usize| -> Vector3 {
         let u = TAU * (column as f64 / columns as f64);
         let v = TAU * (row as f64 / rows as f64);
@@ -3285,8 +3341,9 @@ fn facet_spline(
             tolerance
         }
     };
-    let mut divisions = 4usize;
-    while divisions < 64 && !spline_grid_flat(patch, u0, u1, v0, v1, divisions, tolerance) {
+    let mut divisions = if tess.wires_only { 0 } else { 4usize };
+    while (1..64).contains(&divisions)
+        && !spline_grid_flat(patch, u0, u1, v0, v1, divisions, tolerance) {
         divisions *= 2;
     }
     let at = |u: f64, v: f64| place.point(eval_spline(patch, u, v));

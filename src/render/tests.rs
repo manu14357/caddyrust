@@ -5419,3 +5419,22 @@ fn shape_mark_in_a_truetype_style_emits_no_empty_glyph_run() {
     assert!(scene.glyphs.iter().all(|glyph| !glyph.text.is_empty()));
     assert!(scene.glyphs.is_empty(), "{} glyph runs", scene.glyphs.len());
 }
+
+/// Skipping the face mesh must not change the lines of a solid.
+#[test]
+fn wires_match_the_full_tessellation() {
+    use crate::entities::acis::primitives::{build_cylinder, build_sphere};
+    for document in [
+        build_cylinder([0.0, 0.0, 0.0], 2.0, 5.0),
+        build_sphere([1.0, 2.0, 3.0], 4.0),
+    ] {
+        let full = super::tess::tessellate(&document);
+        let wires = super::tess::wires(&document, None);
+        assert!(!full.triangles.is_empty());
+        assert!(wires.triangles.is_empty());
+        assert_eq!(format!("{:?}", wires.edges), format!("{:?}", full.edges));
+        assert_eq!(format!("{:?}", wires.edge_curves), format!("{:?}", full.edge_curves));
+        assert_eq!(format!("{:?}", wires.isolines), format!("{:?}", full.isolines));
+        assert_eq!(format!("{:?}", wires.isoline_curves), format!("{:?}", full.isoline_curves));
+    }
+}
