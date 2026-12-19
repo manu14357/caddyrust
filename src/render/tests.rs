@@ -1255,7 +1255,7 @@ fn shp_text_accepts_an_in_memory_font_file() {
 }
 
 #[test]
-fn text_style_defaults_are_applied_to_strokes() {
+fn texts_keep_their_own_width_and_slant() {
     let dir = std::env::temp_dir().join("caddyrust-render-text-style-font");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
@@ -1280,12 +1280,18 @@ fn text_style_defaults_are_applied_to_strokes() {
 
     let mut narrow_text = Text::with_value("A", Vector3::ZERO).with_height(6.0);
     narrow_text.style = "Narrow".to_string();
+    narrow_text.width_factor = 0.5;
     let narrow_handle = doc.add_entity(EntityType::Text(narrow_text)).unwrap();
     let mut mirrored_text = Text::with_value("A", Vector3::new(20.0, 0.0, 0.0)).with_height(6.0);
     mirrored_text.style = "Mirrored".to_string();
     let mirrored_handle = doc.add_entity(EntityType::Text(mirrored_text)).unwrap();
     let mut slanted_text = Text::with_value("A", Vector3::new(40.0, 0.0, 0.0)).with_height(6.0);
     slanted_text.style = "Slanted".to_string();
+    slanted_text.oblique_angle = FRAC_PI_2 / 2.0;
+    // A style does not change the texts that do not follow it.
+    let mut wide_text = Text::with_value("A", Vector3::new(60.0, 0.0, 0.0)).with_height(6.0);
+    wide_text.style = "Narrow".to_string();
+    let wide_handle = doc.add_entity(EntityType::Text(wide_text)).unwrap();
     let slanted_handle = doc.add_entity(EntityType::Text(slanted_text)).unwrap();
 
     let mut options = CompileOptions::default();
@@ -1318,6 +1324,7 @@ fn text_style_defaults_are_applied_to_strokes() {
     assert!((mirrored_bounds.0 - 12.0).abs() < 1e-6);
     let slanted_bounds = bounds(slanted_handle);
     assert!((slanted_bounds.1 - 54.0).abs() < 1e-6);
+    assert!((bounds(wide_handle).1 - 68.0).abs() < 1e-6);
 
     let _ = std::fs::remove_dir_all(dir);
 }

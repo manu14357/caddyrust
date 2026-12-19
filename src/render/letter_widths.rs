@@ -22,10 +22,13 @@ impl LetterWidths {
         let name = name.strip_suffix(".shx").or(name.strip_suffix(".ttf")).unwrap_or(&name);
         let (table, factor) = match name {
             "txt" => (Some((&TXT, 1000.0)), 1.0),
-            "romans" | "romand" | "simplex" => (Some((&SIMPLEX, 21.0)), 1.0),
+            "monotxt" => (Some((&[1; 95], 1.0)), 1.0),
+            "romans" | "romand" | "simplex" | "romans_iv25" => (Some((&SIMPLEX, 21.0)), 1.0),
+            "romant" => (Some((&SIMPLEX, 21.0)), 1.05),
             "arial" | "arialuni" | "helvetica" => (Some((&SANS, 716.0)), 1.0),
             "arialn" | "arial narrow" => (Some((&SANS, 716.0)), 0.82),
-            "isocp" | "isocp2" | "isocp3" => (None, 0.86),
+            "tahoma" => (Some((&SANS, 716.0)), 0.97),
+            "isocp" | "isocp2" | "isocp3" => (None, 0.96),
             _ => return None,
         };
         Some(LetterWidths { table, factor })
@@ -48,7 +51,7 @@ impl LetterWidths {
 }
 
 /// Thousandths of the text height, from the widths drawings keep of their
-/// paragraph texts.
+/// paragraph texts and of centred and right-aligned texts.
 #[rustfmt::skip]
 const TXT: [u16; 95] = [
     // blank ! " # $ % & ' ( ) * + , - . /
@@ -65,10 +68,11 @@ const TXT: [u16; 95] = [
     1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 0, 0, 0, 1000,
 ];
 
-/// The simplex Roman of the Hershey fonts, 21 units high.
+/// The simplex Roman of the Hershey fonts, 21 units high, with the wider blank
+/// of CAD fonts.
 #[rustfmt::skip]
 const SIMPLEX: [u16; 95] = [
-    16, 10, 16, 21, 20, 24, 26, 10, 14, 14, 16, 26, 10, 26, 10, 22,
+    21, 10, 16, 21, 20, 24, 26, 10, 14, 14, 16, 26, 10, 26, 10, 22,
     20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 10, 10, 24, 26, 24, 18,
     27, 18, 21, 21, 21, 19, 18, 21, 22, 8, 16, 21, 17, 24, 22, 22,
     21, 22, 21, 20, 16, 22, 18, 24, 20, 18, 20, 14, 14, 14, 16, 16,
@@ -99,7 +103,7 @@ mod tests {
         assert_eq!(txt.advance('W', 0.5), 1.333);
         // Not in the table: the width of the built-in letter.
         assert_eq!(txt.advance('\u{00B0}', 0.5), 0.5);
-        assert_eq!(LetterWidths::of_font("isocp").unwrap().advance('A', 1.0), 0.86);
+        assert_eq!(LetterWidths::of_font("isocp").unwrap().advance('A', 1.0), 0.96);
         assert!(LetterWidths::of_font("romans.shx").unwrap().are_exact());
         assert!(LetterWidths::of_font("company.shx").is_none());
     }

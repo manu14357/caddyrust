@@ -1843,6 +1843,7 @@ impl<'a> Compiler<'a> {
             .filter(|height| *height > 1e-9)
             .unwrap_or(2.5)
             * symbol_scale;
+        let (width_factor, oblique) = self.style_look("Standard");
         for vertex in &vertices {
             if vertex.label.is_empty() {
                 continue;
@@ -1857,8 +1858,8 @@ impl<'a> Compiler<'a> {
                     use_alignment: false,
                     height: label_height,
                     rotation: 0.0,
-                    width_factor: 1.0,
-                    oblique: 0.0,
+                    width_factor,
+                    oblique,
                     horizontal: 0,
                     vertical: 0,
                     normal: Vector3::UNIT_Z,
@@ -2120,55 +2121,30 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    /// A label as its style shows it. Width factor and slant are those of the
+    /// text: a style only sets them for new texts.
     fn effective_label<'t>(
         &self,
         label: &super::text_draw::GlyphLabel<'t>,
         style_name: &str,
     ) -> super::text_draw::GlyphLabel<'t> {
-        let Some(style) = self.doc.text_styles.get(style_name) else {
-            return super::text_draw::GlyphLabel {
-                text: label.text.clone(),
-                shape_number: label.shape_number,
-                insertion: label.insertion,
-                alignment: label.alignment,
-                use_alignment: label.use_alignment,
-                height: label.height,
-                rotation: label.rotation,
-                width_factor: label.width_factor,
-                oblique: label.oblique,
-                horizontal: label.horizontal,
-                vertical: label.vertical,
-                normal: label.normal,
-                backward: label.backward,
-                upside_down: label.upside_down,
-            };
-        };
-        let entity_width = if label.width_factor == 0.0 {
-            1.0
-        } else {
-            label.width_factor
-        };
-        let style_width = if style.width_factor == 0.0 {
-            1.0
-        } else {
-            style.width_factor
-        };
-        super::text_draw::GlyphLabel {
-            text: label.text.clone(),
-            shape_number: label.shape_number,
-            insertion: label.insertion,
-            alignment: label.alignment,
-            use_alignment: label.use_alignment,
-            height: label.height,
-            rotation: label.rotation,
-            width_factor: entity_width * style_width,
-            oblique: label.oblique + style.oblique_angle,
-            horizontal: label.horizontal,
-            vertical: label.vertical,
-            normal: label.normal,
-            backward: label.backward || style.flags.backward,
-            upside_down: label.upside_down || style.flags.upside_down,
+        let mut label = label.clone();
+        if label.width_factor == 0.0 {
+            label.width_factor = 1.0;
         }
+        if let Some(style) = self.doc.text_styles.get(style_name) {
+            label.backward |= style.flags.backward;
+            label.upside_down |= style.flags.upside_down;
+        }
+        label
+    }
+
+    /// Width factor and slant of a text style, for text without its own.
+    pub(super) fn style_look(&self, style: &str) -> (f64, f64) {
+        self.doc.text_styles.get(style).map_or((1.0, 0.0), |style| {
+            let width = style.width_factor;
+            (if width == 0.0 { 1.0 } else { width }, style.oblique_angle)
+        })
     }
 
     fn ttf_font(&mut self, font: &TtfRef) -> Option<&fontdue::Font> {
@@ -2483,24 +2459,11 @@ impl<'a> Compiler<'a> {
         if height <= 1e-12 {
             return 0.0;
         }
-        let entity_width = if text.width_factor == 0.0 {
+        let width_factor = if text.width_factor == 0.0 {
             1.0
         } else {
             text.width_factor
         };
-        let style_width = self
-            .doc
-            .text_styles
-            .get(&text.style)
-            .map(|style| {
-                if style.width_factor == 0.0 {
-                    1.0
-                } else {
-                    style.width_factor
-                }
-            })
-            .unwrap_or(1.0);
-        let width_factor = entity_width * style_width;
         let fallback =
             crate::entities::text::estimated_width_in_heights(&text.value) * height * width_factor;
         let Some(face) = self.font_for(&text.style) else {
@@ -2704,6 +2667,7 @@ impl<'a> Compiler<'a> {
         let side = Vector3::new(-tangent.y, tangent.x, 0.0);
         let anchor = position + tangent * mark.offset_along + side * mark.offset_perp;
         let text = mark.text.clone().unwrap_or_default();
+        let (width_factor, oblique) = self.style_look(mark.style_name.as_ref());
         let glyph_transform = self.active_transform.clone();
         let shape_scale = if matches!(
             self.font_for(mark.style_name.as_ref()),
@@ -2725,8 +2689,8 @@ impl<'a> Compiler<'a> {
                 use_alignment: false,
                 height: mark.scale.abs().max(1e-6) * shape_scale,
                 rotation: angle,
-                width_factor: 1.0,
-                oblique: 0.0,
+                width_factor,
+                oblique,
                 horizontal: 1,
                 vertical: 2,
                 normal: Vector3::UNIT_Z,
@@ -4313,6 +4277,7 @@ impl<'a> Compiler<'a> {
         } else {
             data.style_name.as_str()
         };
+        let (width_factor, oblique) = self.style_look(style_name);
         self.draw_label(
             &super::text_draw::GlyphLabel {
                 text: (&data.text).into(),
@@ -4322,8 +4287,8 @@ impl<'a> Compiler<'a> {
                 use_alignment: false,
                 height: data.height.abs().max(1e-6),
                 rotation: data.rotation,
-                width_factor: 1.0,
-                oblique: 0.0,
+                width_factor,
+                oblique,
                 horizontal: 0,
                 vertical: 0,
                 normal: data.normal,

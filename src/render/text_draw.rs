@@ -6,6 +6,7 @@ use crate::types::{Matrix3, Transform, Vector2, Vector3};
 
 use super::shx::ShapeFont;
 
+#[derive(Clone)]
 pub(crate) struct GlyphLabel<'a> {
     pub text: Cow<'a, str>,
     pub shape_number: Option<u16>,

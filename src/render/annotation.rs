@@ -123,9 +123,8 @@ impl Compiler<'_> {
                     insertion_point: to_plane * place(x, y),
                     height,
                     rotation,
-                    // The style's own factor and slant come on top again.
-                    width_factor: width_factor / style_width,
-                    oblique_angle: oblique.map_or(0.0, |oblique| oblique - style_oblique),
+                    width_factor,
+                    oblique_angle: oblique.unwrap_or(style_oblique),
                     style: mtext.style.clone(),
                     normal,
                     ..Text::default()
@@ -324,14 +323,6 @@ impl Compiler<'_> {
         parts
     }
 
-    /// Width factor and slant of a text style.
-    fn style_look(&self, style: &str) -> (f64, f64) {
-        self.doc.text_styles.get(style).map_or((1.0, 0.0), |style| {
-            let width = style.width_factor;
-            (if width == 0.0 { 1.0 } else { width }, style.oblique_angle)
-        })
-    }
-
     /// Width of `text` in `style`, in text heights at width factor 1.
     fn advance(&mut self, style: &str, text: &str) -> f64 {
         if text.is_empty() {
@@ -342,12 +333,9 @@ impl Compiler<'_> {
         } else {
             text.to_string()
         };
-        // The factor of the style is part of the layout.
-        let width = self.style_look(style).0;
         self.text_advance(&Text {
             value: spelled,
             height: 1.0,
-            width_factor: 1.0 / width,
             style: style.to_string(),
             ..Text::default()
         })
