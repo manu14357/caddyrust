@@ -47,10 +47,8 @@ pub struct DwgMergedReader {
     _mode: MergeMode,
     /// DXF version
     dxf_version: DxfVersion,
-    /// Raw data (kept for lazy text/handle setup in ThreeStream mode)
-    raw_data: Option<Vec<u8>>,
-    /// Document code page used by lazily-created stream readers.
-    encoding: crate::io::dxf::code_page::LegacyEncoding,
+    /// Text and handle readers are still to be set up (ThreeStream mode).
+    lazy: bool,
     /// Handle-stream bit count from the R2010+ MC framing field.
     /// Stored so unknown entities can reproduce the correct framing on write.
     handle_bits: i64,
@@ -129,8 +127,7 @@ impl DwgMergedReader {
                     handle: Some(handle),
                     _mode: mode,
                     dxf_version,
-                    raw_data: None,
-                    encoding,
+                    lazy: false,
                     handle_bits: 0,
                     ref_handle: 0,
                     leader_diagnostics: Vec::new(),
@@ -145,7 +142,7 @@ impl DwgMergedReader {
                 // Text and handle readers will be set up later via
                 // setup_text_and_handle() after the caller reads the BL.
                 let main_reader =
-                    DwgBitReader::with_encoding(data.clone(), dwg, dxf_version, encoding);
+                    DwgBitReader::with_encoding(data, dwg, dxf_version, encoding);
 
                 DwgMergedReader {
                     main: main_reader,
@@ -153,8 +150,7 @@ impl DwgMergedReader {
                     handle: None,
                     _mode: mode,
                     dxf_version,
-                    raw_data: Some(data),
-                    encoding,
+                    lazy: true,
                     handle_bits: 0,
                     ref_handle: 0,
                     leader_diagnostics: Vec::new(),
@@ -186,8 +182,7 @@ impl DwgMergedReader {
             handle,
             _mode: mode,
             dxf_version,
-            raw_data: None,
-            encoding: encoding_rs::WINDOWS_1252.into(),
+            lazy: false,
             handle_bits: 0,
             ref_handle: 0,
             leader_diagnostics: Vec::new(),
@@ -205,19 +200,15 @@ impl DwgMergedReader {
     ///
     /// Layout: `[RL][main_data...][text...][modular_short][flag@RL-1][handles...]`
     pub fn setup_text_and_handle(&mut self, total_size_bits: i64) {
-        if let Some(ref data) = self.raw_data {
-            let dwg = DwgVersion::from_dxf_version(self.dxf_version).unwrap_or(DwgVersion::AC15);
-
+        if self.lazy {
             // Text reader — the flag bit is at RL − 1 (per-object convention,
             // matching the classes reader and object reader).
-            let mut text_reader =
-                DwgBitReader::with_encoding(data.clone(), dwg, self.dxf_version, self.encoding);
+            let mut text_reader = self.main.sibling();
             self.text_start_bit = text_reader.set_position_by_flag(total_size_bits - 1);
             self.text = Some(text_reader);
 
             self.handle_start_bit = total_size_bits;
-            let mut handle_reader =
-                DwgBitReader::with_encoding(data.clone(), dwg, self.dxf_version, self.encoding);
+            let mut handle_reader = self.main.sibling();
             handle_reader.set_position_in_bits(self.handle_start_bit);
             self.handle = Some(handle_reader);
         }

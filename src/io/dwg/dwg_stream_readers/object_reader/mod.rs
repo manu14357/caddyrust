@@ -24,6 +24,7 @@ pub mod objects;
 pub mod tables;
 
 use crate::error::{DxfError, Result};
+use crate::io::dwg::dwg_stream_readers::bit_reader::DwgBitReader;
 use crate::io::dwg::dwg_stream_readers::merged_reader::DwgMergedReader;
 use crate::io::dwg::dwg_version::DwgVersion;
 use crate::io::dwg::mesh_budget::MeshFaceBudget;
@@ -288,7 +289,7 @@ impl DwgObjectReader {
                 self.data.len()
             )));
         }
-        self.read_raw_record(&self.data[pos..pos + size], handle_bits)
+        self.read_record_in(&self.data, pos..pos + size, handle_bits)
     }
 
     /// Decode an already captured merged record without adding file framing.
@@ -297,12 +298,23 @@ impl DwgObjectReader {
         data: &[u8],
         handle_bits: i64,
     ) -> Result<(i16, DwgMergedReader)> {
-        let size = data.len();
-        let merged_data: Arc<[u8]> = Arc::from(data);
+        self.read_record_in(&Arc::new(data.to_vec()), 0..data.len(), handle_bits)
+    }
 
-        // 4. For R2007+ (ThreeStream): read type_code from a temp reader,
-        //    then manually construct the three sub-readers with correct
-        //    stream positions.
+    /// The streams of the merged record in `range` of `data`, which they
+    /// read in place.
+    fn read_record_in(
+        &self,
+        data: &Arc<Vec<u8>>,
+        range: std::ops::Range<usize>,
+        handle_bits: i64,
+    ) -> Result<(i16, DwgMergedReader)> {
+        let total_data_bits = range.len() as i64 * 8;
+        let dwg = DwgVersion::from_dxf_version(self.dxf_version).unwrap_or(DwgVersion::AC15);
+        let mut main = DwgBitReader::from_shared(Arc::clone(data), range, dwg, self.dxf_version);
+        main.set_encoding(self.encoding);
+
+        // R2007+ (three streams):
         //
         //    R2007 (AC1021): record contains an RL (total_size_bits) field
         //      after the type code.  Stream positions are derived from RL.
@@ -312,92 +324,44 @@ impl DwgObjectReader {
         //      handle_start = total_data_bits - handle_bits
         //      flag_position = handle_start - 1
         if self.version.r2007_plus() {
-            let dwg = DwgVersion::from_dxf_version(self.dxf_version).unwrap_or(DwgVersion::AC15);
+            let mut text = main.sibling();
+            let mut handles = main.sibling();
+            let type_code = main.read_object_type();
 
-            // Read type_code from temp reader
-            let mut temp = crate::io::dwg::dwg_stream_readers::bit_reader::DwgBitReader::from_shared_with_encoding(
-                Arc::clone(&merged_data),
-                dwg,
-                self.dxf_version,
-                self.encoding,
-            );
-            let type_code = temp.read_object_type();
-
-            // Compute flag_position and handle_start
-            let (flag_position, handle_start, data_start_bits);
-
-            if !self.version.r2010_plus() {
-                // R2007: RL is embedded after type_code
-                let total_size_bits = temp.read_raw_long() as i64;
-                data_start_bits = temp.position_in_bits();
-
-                // Per-object RL convention (matches the reference implementation):
-                // RL = absolute bit position of handle stream start (from bit 0).
-                // Flag bit is at RL - 1.  Handles start at bit RL (NOT byte-aligned).
-                flag_position = total_size_bits - 1;
-                handle_start = total_size_bits;
+            // Per-object RL convention (matches the reference implementation):
+            // RL = absolute bit position of handle stream start (from bit 0).
+            // Flag bit is at RL - 1.  Handles start at bit RL (NOT byte-aligned).
+            let handle_start = if self.version.r2010_plus() {
+                total_data_bits - handle_bits
             } else {
-                // R2010+: No RL field.  Compute from handle_bits (MC).
-                // handle_bits = total_data_bits - handle_start_bits (writer formula)
-                // So: handle_start = total_data_bits - handle_bits
-                data_start_bits = temp.position_in_bits();
-                let total_data_bits = (size as i64) * 8;
-                handle_start = total_data_bits - handle_bits;
-                flag_position = handle_start - 1;
-            }
-
-            // Main reader: starts at data_start_bits (after type_code [+ RL])
-            if handle_start <= data_start_bits || handle_start > size as i64 * 8 {
+                main.read_raw_long()
+            };
+            let data_start = main.position_in_bits();
+            if main.has_error() || handle_start <= data_start || handle_start > total_data_bits {
                 return Err(DxfError::Parse(
                     "Invalid DWG object handle-stream boundary".into(),
                 ));
             }
-            let mut main_reader = crate::io::dwg::dwg_stream_readers::bit_reader::DwgBitReader::from_shared_with_encoding(
-                Arc::clone(&merged_data),
-                dwg,
-                self.dxf_version,
-                self.encoding,
-            );
-            main_reader.set_position_in_bits(data_start_bits);
 
-            // Text reader: positioned by flag at flag_position
-            let mut text_reader = crate::io::dwg::dwg_stream_readers::bit_reader::DwgBitReader::from_shared_with_encoding(
-                Arc::clone(&merged_data),
-                dwg,
-                self.dxf_version,
-                self.encoding,
-            );
-            let main_data_end = text_reader.set_position_by_flag(flag_position);
-            text_reader.check_error()?;
-            if main_data_end < data_start_bits {
+            // The text stream ends at the flag before the handles.
+            let main_data_end = text.set_position_by_flag(handle_start - 1);
+            text.check_error()?;
+            if main_data_end < data_start {
                 return Err(DxfError::Parse(
                     "DWG text stream overlaps object prefix".into(),
                 ));
             }
+            handles.set_position_in_bits(handle_start);
 
-            // Handle reader: starts at bit position handle_start (NOT byte-aligned).
-            let mut handle_reader =
-                crate::io::dwg::dwg_stream_readers::bit_reader::DwgBitReader::from_shared_with_encoding(
-                    Arc::clone(&merged_data),
-                    dwg,
-                    self.dxf_version,
-                    self.encoding,
-                );
-            handle_reader.set_position_in_bits(handle_start);
-
-            let mut reader = DwgMergedReader::from_readers(
-                main_reader,
-                Some(text_reader),
-                Some(handle_reader),
-                self.dxf_version,
-            );
+            let mut reader =
+                DwgMergedReader::from_readers(main, Some(text), Some(handles), self.dxf_version);
             reader.set_handle_bits(handle_bits);
             reader.set_handle_start(handle_start);
             reader.set_main_data_end(main_data_end);
             return Ok((type_code, reader));
         }
 
-        // 5. Create merged reader (pre-R2007, TwoStream)
+        // Before R2007 (two streams):
         //
         //    For R2000–R2004 the merged data layout is:
         //        [BS type_code][RL main_size_bits][H handle][xdata]
@@ -409,60 +373,26 @@ impl DwgObjectReader {
         //
         //    For R13–R14 there is no top-level RL; we pass 0 and
         //    handle reads fall back to position 0.
-        let dwg = DwgVersion::from_dxf_version(self.dxf_version).unwrap_or(DwgVersion::AC15);
-
-        let handle_start_bits = if self.version.r2000_plus() {
-            // Read BS + RL from a disposable temp reader to discover
-            // the split point without consuming from the final reader.
-            let mut temp = crate::io::dwg::dwg_stream_readers::bit_reader::DwgBitReader::from_shared_with_encoding(
-                Arc::clone(&merged_data),
-                dwg,
-                self.dxf_version,
-                self.encoding,
-            );
-            let _tc = temp.read_object_type(); // BS
-            temp.read_raw_long() as i64 // RL = main_size_bits
+        let mut handles = main.sibling();
+        let handle_start = if self.version.r2000_plus() {
+            let mut prefix = main.sibling();
+            prefix.read_object_type();
+            prefix.read_raw_long()
         } else {
-            // R13–R14: no top-level RL.
             0
         };
-
-        // Create main reader (reads from bit 0)
-        if handle_start_bits < 0 || handle_start_bits > size as i64 * 8 {
+        if handle_start < 0 || handle_start > total_data_bits {
             return Err(DxfError::Parse(
                 "Invalid DWG object handle-stream boundary".into(),
             ));
         }
-        let main_reader =
-            crate::io::dwg::dwg_stream_readers::bit_reader::DwgBitReader::from_shared_with_encoding(
-                Arc::clone(&merged_data),
-                dwg,
-                self.dxf_version,
-                self.encoding,
-            );
+        handles.set_position_in_bits(handle_start);
 
-        // Create handle reader positioned at handle_start_bits
-        let mut handle_reader =
-            crate::io::dwg::dwg_stream_readers::bit_reader::DwgBitReader::from_shared_with_encoding(
-                merged_data,
-                dwg,
-                self.dxf_version,
-                self.encoding,
-            );
-        handle_reader.set_position_in_bits(handle_start_bits);
-
-        let mut reader = DwgMergedReader::from_readers(
-            main_reader,
-            None, // no text stream for pre-R2007
-            Some(handle_reader),
-            self.dxf_version,
-        );
-        reader.set_handle_start(handle_start_bits);
-        reader.set_main_data_end(handle_start_bits);
-
-        // 6. Read the type code from the reader
+        // No text stream before R2007: text is in the main stream.
+        let mut reader = DwgMergedReader::from_readers(main, None, Some(handles), self.dxf_version);
+        reader.set_handle_start(handle_start);
+        reader.set_main_data_end(handle_start);
         let type_code = reader.read_object_type();
-
         Ok((type_code, reader))
     }
 

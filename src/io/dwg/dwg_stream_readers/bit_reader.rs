@@ -37,21 +37,18 @@ pub(crate) fn en_color_names(word: u16) -> u16 {
 /// Reads bits from a byte buffer using MSB-first packing within each byte.
 /// Mirrors `DwgBitWriter` on the write side.
 ///
-/// # Internal state
-/// - `data`: The source byte buffer
-/// - `position`: Current byte read position in the stream
-/// - `bit_shift`: Current bit offset within the current byte (0–7)
-/// - `last_byte`: The most recently read byte from the stream
+/// The cursor is one bit position. Every value of up to 57 bits comes from a
+/// single 64-bit load, so the position inside a byte costs nothing.
 #[derive(Clone)]
 pub struct DwgBitReader {
-    /// Source data buffer.
-    data: Arc<[u8]>,
-    /// Current stream byte position (points past the last byte read via advance_byte).
-    position: usize,
-    /// Current bit offset within `last_byte` (0 = no bits consumed yet from last_byte)
-    bit_shift: u8,
-    /// The most recently read byte from the stream.
-    last_byte: u8,
+    /// Buffer this reader has a window into: object records share their section.
+    data: Arc<Vec<u8>>,
+    /// First byte of the window.
+    start: usize,
+    /// Bytes in the window.
+    len: usize,
+    /// Cursor, in bits from the start of the window.
+    pos: i64,
     /// DWG stream version (determines decoding behavior).
     version: DwgVersion,
     /// Exact DXF version (for R2013+/R2018+ sub-version checks).
@@ -74,20 +71,33 @@ pub struct DwgBitReader {
 impl DwgBitReader {
     /// Create a new bit reader over the given data buffer.
     pub fn new(data: Vec<u8>, version: DwgVersion, dxf_version: DxfVersion) -> Self {
-        Self::from_shared(data.into(), version, dxf_version)
+        let len = data.len();
+        Self::from_shared(Arc::new(data), 0..len, version, dxf_version)
     }
 
-    /// Create a reader sharing immutable bytes with sibling stream readers.
-    /// Object records have main/text/handle cursors over identical storage;
-    /// sharing avoids three full record copies per cursor set.
-    pub fn from_shared(data: Arc<[u8]>, version: DwgVersion, dxf_version: DxfVersion) -> Self {
+    /// Create a reader over a part of a buffer that other readers use too.
+    /// An object record has main, text and handle cursors over the same bytes
+    /// of the object section, and none of them copies anything.
+    ///
+    /// A range that does not lie inside `data` reads as an empty stream.
+    pub fn from_shared(
+        data: Arc<Vec<u8>>,
+        range: std::ops::Range<usize>,
+        version: DwgVersion,
+        dxf_version: DxfVersion,
+    ) -> Self {
+        let (start, len) = if range.start <= range.end && range.end <= data.len() {
+            (range.start, range.end - range.start)
+        } else {
+            (0, 0)
+        };
         Self {
-            end_bit: (data.len() as i64).saturating_mul(8),
-            error: std::sync::OnceLock::new(),
             data,
-            position: 0,
-            bit_shift: 0,
-            last_byte: 0,
+            start,
+            len,
+            pos: 0,
+            end_bit: (len as i64).saturating_mul(8),
+            error: std::sync::OnceLock::new(),
             version,
             dxf_version,
             encoding: encoding_rs::WINDOWS_1252.into(),
@@ -97,15 +107,23 @@ impl DwgBitReader {
         }
     }
 
-    pub fn from_shared_with_encoding(
-        data: Arc<[u8]>,
-        version: DwgVersion,
-        dxf_version: DxfVersion,
-        encoding: impl Into<crate::io::dxf::code_page::LegacyEncoding>,
-    ) -> Self {
-        let mut reader = Self::from_shared(data, version, dxf_version);
-        reader.encoding = encoding.into();
+    /// A reader over the same bytes as this one, at their start.
+    pub(crate) fn sibling(&self) -> Self {
+        let mut reader = Self::from_shared(
+            Arc::clone(&self.data),
+            self.start..self.start + self.len,
+            self.version,
+            self.dxf_version,
+        );
+        reader.encoding = self.encoding;
         reader
+    }
+
+    pub(crate) fn set_encoding(
+        &mut self,
+        encoding: impl Into<crate::io::dxf::code_page::LegacyEncoding>,
+    ) {
+        self.encoding = encoding.into();
     }
 
     /// Create a new bit reader with a specific encoding.
@@ -137,30 +155,24 @@ impl DwgBitReader {
     }
 
     /// Current position in bits.
+    #[inline(always)]
     pub fn position_in_bits(&self) -> i64 {
-        // After advance_byte, position points past the byte we read.
-        // The actual bit position is (position * 8) adjusted for bit_shift.
-        let byte_pos = self.position as i64 * 8;
-        if self.bit_shift > 0 {
-            byte_pos + self.bit_shift as i64 - 8
-        } else {
-            byte_pos
-        }
+        self.pos
     }
 
-    /// Current byte position in the stream.
+    /// Current byte position in the stream, past a byte that is partly read.
     pub fn stream_position(&self) -> usize {
-        self.position
+        ((self.pos + 7) >> 3) as usize
     }
 
     /// Current byte position (alias for stream_position).
     pub fn position(&self) -> usize {
-        self.position
+        self.stream_position()
     }
 
     /// Total length of the underlying data buffer.
     pub fn data_len(&self) -> usize {
-        self.data.len()
+        self.len
     }
 
     /// Check the accumulated stream error without changing cursor state.
@@ -171,6 +183,7 @@ impl DwgBitReader {
         }
     }
 
+    #[inline(always)]
     pub(crate) fn has_error(&self) -> bool {
         self.error.get().is_some()
     }
@@ -180,7 +193,7 @@ impl DwgBitReader {
     }
 
     pub(crate) fn set_end_bit(&mut self, end: i64) {
-        if end < 0 || end > (self.data.len() as i64).saturating_mul(8) {
+        if end < 0 || end > (self.len as i64).saturating_mul(8) {
             self.invalidate("DWG stream boundary exceeds record data");
         } else {
             self.end_bit = end;
@@ -196,12 +209,57 @@ impl DwgBitReader {
 
     #[inline(always)]
     fn require_bits(&self, bits: usize) -> bool {
-        let pos = self.position_in_bits();
-        let left = self.end_bit.saturating_sub(pos);
-        if pos >= 0 && left >= 0 && (bits as u64) <= left as u64 && !self.has_error() {
+        // Neither side is ever negative, so the difference cannot overflow.
+        let left = self.end_bit - self.pos;
+        if left >= 0 && bits as u64 <= left as u64 && !self.has_error() {
             return true;
         }
         self.require_bits_slow(bits)
+    }
+
+    /// The bits at the cursor, from the top down. At least 57 of them are
+    /// valid; those past the end of the buffer are zero.
+    #[inline(always)]
+    fn window(&self) -> u64 {
+        let at = self.start + (self.pos >> 3) as usize;
+        let word = match self.data.get(at..at + 8) {
+            Some(bytes) => u64::from_be_bytes(bytes.try_into().unwrap_or([0; 8])),
+            None => self.window_at_end(at),
+        };
+        word << (self.pos & 7)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn window_at_end(&self, at: usize) -> u64 {
+        let mut bytes = [0u8; 8];
+        for (to, from) in bytes.iter_mut().zip(self.data.get(at..).unwrap_or(&[])) {
+            *to = *from;
+        }
+        u64::from_be_bytes(bytes)
+    }
+
+    /// Read `count` bits (1 to 56) as an unsigned number, or 0 in error.
+    #[inline(always)]
+    fn take(&mut self, count: u32) -> u64 {
+        if !self.require_bits(count as usize) {
+            return 0;
+        }
+        let value = self.window() >> (64 - count);
+        self.pos += i64::from(count);
+        value
+    }
+
+    /// The two-bit prefix of a variable-length value, with the bits after it
+    /// moved to the top: at least 55 of those are valid.
+    #[inline(always)]
+    fn take_prefix(&mut self) -> Option<(u64, u64)> {
+        if !self.require_bits(2) {
+            return None;
+        }
+        let window = self.window();
+        self.pos += 2;
+        Some((window >> 62, window << 2))
     }
 
     #[cold]
@@ -232,87 +290,74 @@ impl DwgBitReader {
         }
     }
 
-    /// Clone the entire underlying data buffer.
+    /// The bytes of this reader's window.
+    fn window_bytes(&self) -> &[u8] {
+        &self.data[self.start..self.start + self.len]
+    }
+
+    /// Copy the bytes this reader reads from.
     ///
     /// Used to extract the raw merged-stream record bytes for
     /// round-trip preservation of unknown entities.
     pub fn data_bytes(&self) -> Vec<u8> {
-        self.data.as_ref().to_vec()
+        self.window_bytes().to_vec()
     }
 
-    /// Set the stream position (byte-level) and reset bit shift.
+    /// Set the stream position to the start of a byte.
     pub fn set_position(&mut self, pos: usize) {
-        if pos > self.data.len() {
+        if pos > self.len {
             self.invalidate("DWG seek exceeds input data");
             return;
         }
-        self.position = pos;
-        self.bit_shift = 0;
+        self.pos = pos as i64 * 8;
     }
 
     /// Set position by bit offset.
     pub fn set_position_in_bits(&mut self, pos: i64) {
-        if pos < 0 || pos > (self.data.len() as i64).saturating_mul(8) {
+        if pos < 0 || pos > (self.len as i64).saturating_mul(8) {
             self.invalidate("DWG bit seek exceeds input data");
             return;
         }
-        self.position = (pos >> 3) as usize;
-        self.bit_shift = (pos & 7) as u8;
-
-        if self.bit_shift > 0 {
-            self.advance_byte();
-        }
+        self.pos = pos;
     }
 
     /// Length of the underlying data buffer.
     pub fn length(&self) -> usize {
-        self.data.len()
+        self.len
     }
 
-    /// Read the next raw byte from the stream into `last_byte`.
-    pub fn advance_byte(&mut self) {
-        if self.position < self.data.len() {
-            self.last_byte = self.data[self.position];
-            self.position += 1;
-        } else {
-            self.invalidate("Read past the end of DWG data");
-            self.last_byte = 0;
-        }
-    }
-
-    /// Advance by `offset` bytes, reading the last one into `last_byte`.
-    pub fn advance(&mut self, offset: usize) {
-        if offset > 1 {
-            self.position += offset - 1;
-        }
-        self.advance_byte(); // reads byte at position and increments
-    }
-
-    /// Read a single byte, applying the current bit shift.
-    ///
-    /// Port of `DwgStreamReaderBase.ReadByte`.
+    /// Read a single byte.
+    #[inline(always)]
     pub fn read_byte(&mut self) -> u8 {
-        if !self.require_bits(8) {
-            return 0;
-        }
-        if self.bit_shift == 0 {
-            self.advance_byte();
-            self.last_byte
-        } else {
-            let last_values = (self.last_byte as u32) << self.bit_shift;
-            self.advance_byte();
-            (last_values | ((self.last_byte as u32) >> (8 - self.bit_shift))) as u8
-        }
+        self.take(8) as u8
     }
 
-    /// Read `length` bytes, applying the current bit shift.
+    /// Read `length` bytes.
     pub fn read_bytes(&mut self, length: usize) -> Vec<u8> {
         if !self.require_bytes(length) {
             return Vec::new();
         }
-        let mut arr = vec![0u8; length];
-        self.apply_shift_to_arr(&mut arr);
-        arr
+        let at = self.start + (self.pos >> 3) as usize;
+        let shift = (self.pos & 7) as u32;
+        self.pos += length as i64 * 8;
+        let source = &self.data[at..];
+        if shift == 0 {
+            return source[..length].to_vec();
+        }
+        // Every byte moves up by `shift` and takes its low bits from the byte
+        // after it, eight at a time.
+        let mut result = Vec::with_capacity(length);
+        let mut words = source[..=length].windows(9).step_by(8);
+        for _ in 0..length / 8 {
+            let Some(word) = words.next() else { break };
+            let high = u64::from_be_bytes(word[..8].try_into().unwrap_or([0; 8]));
+            let value = (high << shift) | (u64::from(word[8]) >> (8 - shift));
+            result.extend_from_slice(&value.to_be_bytes());
+        }
+        for pair in source[result.len()..=length].windows(2) {
+            result.push((pair[0] << shift) | (pair[1] >> (8 - shift)));
+        }
+        result
     }
 
     /// Read 16 sentinel bytes.
@@ -325,21 +370,9 @@ impl DwgBitReader {
     // ════════════════════════════════════════════════════════════════════════
 
     /// Read a single bit (B type).
+    #[inline(always)]
     pub fn read_bit(&mut self) -> bool {
-        if !self.require_bits(1) {
-            return false;
-        }
-        if self.bit_shift == 0 {
-            self.advance_byte();
-            let result = (self.last_byte & 128) == 128;
-            self.bit_shift = 1;
-            result
-        } else {
-            let value = ((self.last_byte as u32) << self.bit_shift & 128) == 128;
-            self.bit_shift += 1;
-            self.bit_shift &= 7;
-            value
-        }
+        self.take(1) != 0
     }
 
     /// Read a single bit and return as i16 (0 or 1).
@@ -352,44 +385,14 @@ impl DwgBitReader {
     }
 
     /// Read a 2-bit value (BB type).
+    #[inline(always)]
     pub fn read_2bits(&mut self) -> u8 {
-        if !self.require_bits(2) {
-            return 0;
-        }
-        if self.bit_shift == 0 {
-            self.advance_byte();
-            let value = self.last_byte >> 6;
-            self.bit_shift = 2;
-            value
-        } else if self.bit_shift == 7 {
-            let last_value = (self.last_byte << 1) & 2;
-            self.advance_byte();
-            let value = last_value | (self.last_byte >> 7);
-            self.bit_shift = 1;
-            value
-        } else {
-            let value = (self.last_byte >> (6 - self.bit_shift)) & 3;
-            self.bit_shift += 2;
-            self.bit_shift &= 7;
-            value
-        }
+        self.take(2) as u8
     }
 
     /// Read a 3-bit value (3B type, used for BLL size prefix).
     fn read_3bits(&mut self) -> u8 {
-        let mut b = 0u8;
-        if self.read_bit() {
-            b = 1;
-        }
-        b <<= 1;
-        if self.read_bit() {
-            b |= 1;
-        }
-        b <<= 1;
-        if self.read_bit() {
-            b |= 1;
-        }
-        b
+        self.take(3) as u8
     }
 
     // ════════════════════════════════════════════════════════════════════════
@@ -397,25 +400,23 @@ impl DwgBitReader {
     // ════════════════════════════════════════════════════════════════════════
 
     /// Read a BitShort (BS type) — variable-length i16.
+    #[inline]
     pub fn read_bit_short(&mut self) -> i16 {
-        match self.read_2bits() {
-            0 => {
-                // 00: A short (2 bytes) follows, little-endian
-                self.read_raw_short()
+        match self.take_prefix() {
+            // 00: A short (2 bytes) follows, little-endian
+            Some((0, rest)) if self.require_bits(16) => {
+                self.pos += 16;
+                ((rest >> 48) as u16).swap_bytes() as i16
             }
-            1 => {
-                // 01: An unsigned char (1 byte) follows
-                self.read_byte() as i16
+            // 01: An unsigned char (1 byte) follows
+            Some((1, rest)) if self.require_bits(8) => {
+                self.pos += 8;
+                (rest >> 56) as i16
             }
-            2 => {
-                // 10: 0
-                0
-            }
-            3 => {
-                // 11: 256
-                256
-            }
-            _ => unreachable!(),
+            // 11: 256
+            Some((3, _)) => 256,
+            // 10: 0
+            _ => 0,
         }
     }
 
@@ -445,24 +446,21 @@ impl DwgBitReader {
     }
 
     /// Read a BitLong (BL type) — variable-length i32.
+    #[inline]
     pub fn read_bit_long(&mut self) -> i32 {
-        match self.read_2bits() {
-            0 => {
-                // 00: A long (4 bytes) follows, little-endian
-                self.read_raw_long() as i32
+        match self.take_prefix() {
+            // 00: A long (4 bytes) follows, little-endian
+            Some((0, rest)) if self.require_bits(32) => {
+                self.pos += 32;
+                ((rest >> 32) as u32).swap_bytes() as i32
             }
-            1 => {
-                // 01: An unsigned char (1 byte) follows
-                self.read_byte() as i32
+            // 01: An unsigned char (1 byte) follows
+            Some((1, rest)) if self.require_bits(8) => {
+                self.pos += 8;
+                (rest >> 56) as i32
             }
-            2 => {
-                // 10: 0
-                0
-            }
-            _ => {
-                // 11: not used
-                0 // graceful fallback
-            }
+            // 10: 0; 11 is not used
+            _ => 0,
         }
     }
 
@@ -491,60 +489,40 @@ impl DwgBitReader {
     }
 
     /// Read a BitDouble (BD type) — variable-length f64.
+    #[inline]
     pub fn read_bit_double(&mut self) -> f64 {
         match self.read_2bits() {
-            0 => {
-                // 00: A full IEEE double follows
-                self.read_raw_double()
-            }
-            1 => {
-                // 01: 1.0
-                1.0
-            }
-            2 => {
-                // 10: 0.0
-                0.0
-            }
-            _ => {
-                // 11: not used
-                0.0
-            }
+            // 00: A full IEEE double follows
+            0 => self.read_raw_double(),
+            // 01: 1.0
+            1 => 1.0,
+            // 10: 0.0; 11 is not used
+            _ => 0.0,
         }
     }
 
     /// Read a BitDouble with a default value (DD type).
     ///
     /// Differential encoding that compares with a default, patching bytes.
+    #[inline]
     pub fn read_bit_double_with_default(&mut self, def: f64) -> f64 {
-        let mut arr = def.to_le_bytes();
         match self.read_2bits() {
-            0 => {
-                // 00: No data, use default
-                def
-            }
+            // 00: No data, use default
+            0 => def,
+            // 01: 4 bytes follow, replacing bytes 0–3 of default
             1 => {
-                // 01: 4 bytes follow, replacing bytes 0–3 of default
-                arr[0] = self.read_byte();
-                arr[1] = self.read_byte();
-                arr[2] = self.read_byte();
-                arr[3] = self.read_byte();
-                f64::from_le_bytes(arr)
+                let low = u64::from((self.take(32) as u32).swap_bytes());
+                f64::from_bits((def.to_bits() & !0xFFFF_FFFF) | low)
             }
+            // 10: 6 bytes follow — 2 replace bytes 4–5, 4 replace bytes 0–3
             2 => {
-                // 10: 6 bytes follow — 2 replace bytes 4–5, 4 replace bytes 0–3
-                arr[4] = self.read_byte();
-                arr[5] = self.read_byte();
-                arr[0] = self.read_byte();
-                arr[1] = self.read_byte();
-                arr[2] = self.read_byte();
-                arr[3] = self.read_byte();
-                f64::from_le_bytes(arr)
+                let value = self.take(48);
+                let middle = u64::from(((value >> 32) as u16).swap_bytes());
+                let low = u64::from((value as u32).swap_bytes());
+                f64::from_bits((def.to_bits() & !0xFFFF_FFFF_FFFF) | (middle << 32) | low)
             }
-            3 => {
-                // 11: A full RD follows
-                self.read_raw_double()
-            }
-            _ => unreachable!(),
+            // 11: A full RD follows
+            _ => self.read_raw_double(),
         }
     }
 
@@ -558,13 +536,15 @@ impl DwgBitReader {
     }
 
     /// Read a raw short (RS type) — 2 bytes, little-endian.
+    #[inline]
     pub fn read_raw_short(&mut self) -> i16 {
-        i16::from_le_bytes([self.read_byte(), self.read_byte()])
+        self.read_raw_ushort() as i16
     }
 
     /// Read a raw unsigned short.
+    #[inline]
     pub fn read_raw_ushort(&mut self) -> u16 {
-        u16::from_le_bytes([self.read_byte(), self.read_byte()])
+        (self.take(16) as u16).swap_bytes()
     }
 
     /// Read a raw long (RL type).
@@ -572,30 +552,32 @@ impl DwgBitReader {
     /// The DWG field is a signed 32-bit integer. The return type is `i64` so
     /// callers can use it next to handles without an extra cast. The sign of
     /// the 32-bit value is preserved.
+    #[inline]
     pub fn read_raw_long(&mut self) -> i64 {
-        i64::from(i32::from_le_bytes([
-            self.read_byte(),
-            self.read_byte(),
-            self.read_byte(),
-            self.read_byte(),
-        ]))
+        i64::from((self.take(32) as u32).swap_bytes() as i32)
     }
 
     /// Read a raw unsigned long. The DWG field is 4 bytes.
+    #[inline]
     pub fn read_raw_ulong(&mut self) -> u64 {
-        u64::from(u32::from_le_bytes([
-            self.read_byte(),
-            self.read_byte(),
-            self.read_byte(),
-            self.read_byte(),
-        ]))
+        u64::from((self.take(32) as u32).swap_bytes())
     }
 
     /// Read a raw double (RD type) — 8 bytes, little-endian IEEE 754.
+    #[inline]
     pub fn read_raw_double(&mut self) -> f64 {
-        let mut arr = [0u8; 8];
-        self.apply_shift_to_arr(&mut arr);
-        f64::from_le_bytes(arr)
+        if !self.require_bits(64) {
+            return 0.0;
+        }
+        let at = self.start + (self.pos >> 3) as usize;
+        let shift = (self.pos & 7) as u32;
+        self.pos += 64;
+        let high = match self.data.get(at..at + 8) {
+            Some(bytes) => u64::from_be_bytes(bytes.try_into().unwrap_or([0; 8])),
+            None => return 0.0, // checked above
+        };
+        let next = u64::from(self.data.get(at + 8).copied().unwrap_or(0));
+        f64::from_bits(((high << shift) | (next >> (8 - shift))).swap_bytes())
     }
 
     // ════════════════════════════════════════════════════════════════════════
@@ -837,21 +819,23 @@ impl DwgBitReader {
     }
 
     /// Read `length` big-endian handle bytes and convert to u64.
+    #[inline]
     fn read_handle_bytes(&mut self, length: usize) -> u64 {
-        // Handle values are at most 8 bytes (u64). Reject a corrupt length.
-        if length > 8 {
-            self.invalidate("DWG handle exceeds 64 bits");
-            return 0;
+        match length {
+            0 => 0,
+            1..=7 => self.take(length as u32 * 8),
+            8 => {
+                if !self.require_bits(64) {
+                    return 0;
+                }
+                (self.take(32) << 32) | self.take(32)
+            }
+            // Handle values are at most 8 bytes (u64). Reject a corrupt length.
+            _ => {
+                self.invalidate("DWG handle exceeds 64 bits");
+                0
+            }
         }
-        let mut buf = [0u8; 8];
-        let raw = &mut buf[..length];
-        self.apply_shift_to_arr(raw);
-        // Convert from big-endian to u64
-        let mut arr = [0u8; 8];
-        for (i, byte) in raw.iter().enumerate() {
-            arr[length - 1 - i] = *byte;
-        }
-        u64::from_le_bytes(arr)
     }
 
     // ════════════════════════════════════════════════════════════════════════
@@ -1204,8 +1188,7 @@ impl DwgBitReader {
             self.is_empty = true;
             self.text_stream_pos = -1;
             self.text_stream_end_pos = position;
-            self.position = self.data.len();
-            self.bit_shift = 0;
+            self.pos = self.len as i64 * 8;
             position
         }
     }
@@ -1232,15 +1215,17 @@ impl DwgBitReader {
         value
     }
 
-    /// Reset the bit shift and read a CRC (2 bytes, little-endian).
+    /// Skip to the next whole byte and read a CRC (2 bytes, little-endian).
+    /// The CRC follows the stream, so it may lie past the stream's end.
     pub fn reset_shift(&mut self) -> u16 {
-        if self.bit_shift > 0 {
-            self.bit_shift = 0;
-        }
-        self.advance_byte();
-        let lo = self.last_byte as u16;
-        self.advance_byte();
-        lo | ((self.last_byte as u16) << 8)
+        let at = self.stream_position();
+        let Some(bytes) = self.window_bytes().get(at..at + 2) else {
+            self.invalidate("Read past the end of DWG data");
+            return 0;
+        };
+        let crc = u16::from_le_bytes([bytes[0], bytes[1]]);
+        self.pos = (at as i64 + 2) * 8;
+        crc
     }
 
     /// Read a raw short using big-endian order (for handle section chunk sizes).
@@ -1253,51 +1238,6 @@ impl DwgBitReader {
     // ════════════════════════════════════════════════════════════════════════
     //  Internal helpers
     // ════════════════════════════════════════════════════════════════════════
-
-    /// Apply the current bit shift to a raw byte array read from the stream.
-    fn apply_shift_to_arr(&mut self, arr: &mut [u8]) {
-        let length = arr.len();
-        if !self.require_bytes(length) {
-            arr.fill(0);
-            return;
-        }
-        // Read raw bytes from stream
-        let start = self.position;
-        if start >= self.data.len() {
-            // Past end of data — fill with zeros
-            arr.iter_mut().for_each(|b| *b = 0);
-            return;
-        }
-        let end = (start + length).min(self.data.len());
-        let available = end - start;
-        arr[..available].copy_from_slice(&self.data[start..end]);
-        self.position = end;
-
-        if self.bit_shift == 0 {
-            if available > 0 {
-                self.last_byte = arr[available - 1];
-            }
-            return;
-        }
-
-        let shift = 8 - self.bit_shift;
-        // Eight bytes at a time: every byte moves down by `shift` and takes
-        // its top bits from the byte before it.
-        let mut words = arr[..available].chunks_exact_mut(8);
-        for word in &mut words {
-            let mut bytes = [0u8; 8];
-            bytes.copy_from_slice(word);
-            let value = u64::from_be_bytes(bytes);
-            let carry = (self.last_byte as u64) << (56 + self.bit_shift as u32);
-            self.last_byte = bytes[7];
-            word.copy_from_slice(&((value >> shift) | carry).to_be_bytes());
-        }
-        for byte in words.into_remainder() {
-            let last_value = (self.last_byte as u32) << self.bit_shift;
-            self.last_byte = *byte;
-            *byte = (last_value | ((self.last_byte as u32) >> shift)) as u8;
-        }
-    }
 
     /// Compute the string data section boundaries from the flag position.
     ///
@@ -1575,6 +1515,86 @@ mod tests {
                 assert!(reader.check_error().is_ok());
             }
         }
+    }
+
+    /// Every fixed-size value, in a record that lies inside a larger buffer,
+    /// against the same bits taken one by one. The last ones end with the
+    /// buffer, where there are no 64 bits left to load.
+    #[test]
+    fn values_agree_with_single_bits_at_every_offset() {
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let bytes: Vec<u8> = (0..64)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed as u8
+            })
+            .collect();
+        let shared = Arc::new(bytes);
+        for range in [0..64, 5..40, 40..64] {
+            let end = range.len() as i64 * 8;
+            let reader = || {
+                DwgBitReader::from_shared(
+                    Arc::clone(&shared),
+                    range.clone(),
+                    DwgVersion::AC18,
+                    DxfVersion::AC1018,
+                )
+            };
+            for at in 0..end {
+                let bits = |count: i64| {
+                    let mut reader = reader();
+                    reader.set_position_in_bits(at);
+                    let mut value = 0u64;
+                    for _ in 0..count {
+                        value = (value << 1) | u64::from(reader.read_bit());
+                    }
+                    (value, reader.check_error().is_ok())
+                };
+                let read = |count: i64, read: &dyn Fn(&mut DwgBitReader) -> u64| {
+                    let mut reader = reader();
+                    reader.set_position_in_bits(at);
+                    let value = read(&mut reader);
+                    let (expected, fits) = bits(count);
+                    assert_eq!(reader.check_error().is_ok(), fits, "{count} bits at {at}");
+                    if fits {
+                        assert_eq!(value, expected, "{count} bits at {at}");
+                        assert_eq!(reader.position_in_bits(), at + count);
+                    }
+                };
+                read(2, &|r| u64::from(r.read_2bits()));
+                read(8, &|r| u64::from(r.read_byte()));
+                read(16, &|r| u64::from(r.read_raw_ushort().swap_bytes()));
+                read(32, &|r| u64::from((r.read_raw_ulong() as u32).swap_bytes()));
+                read(64, &|r| r.read_raw_double().to_bits().swap_bytes());
+                read(64, &|r| r.read_handle_bytes(8));
+                read(56, &|r| r.read_handle_bytes(7));
+                for length in [1usize, 7, 8, 9, 16, 23] {
+                    let mut reader = reader();
+                    reader.set_position_in_bits(at);
+                    let copied = reader.read_bytes(length);
+                    if at + length as i64 * 8 <= end {
+                        let mut single = reader_at(&shared, range.start as i64 * 8 + at);
+                        let expected: Vec<u8> = (0..length).map(|_| single.read_byte()).collect();
+                        assert_eq!(copied, expected, "{length} bytes at {at}");
+                    } else {
+                        assert!(copied.is_empty() && reader.check_error().is_err());
+                    }
+                }
+            }
+        }
+    }
+
+    fn reader_at(bytes: &Arc<Vec<u8>>, bit: i64) -> DwgBitReader {
+        let mut reader = DwgBitReader::from_shared(
+            Arc::clone(bytes),
+            0..bytes.len(),
+            DwgVersion::AC18,
+            DxfVersion::AC1018,
+        );
+        reader.set_position_in_bits(bit);
+        reader
     }
 
     #[test]

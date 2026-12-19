@@ -71,7 +71,8 @@ fn anchor_points_at(object: &crate::classes::arch::ArchObject, host: Handle) -> 
         return false;
     }
     let mut reader = DwgBitReader::from_shared(
-        std::sync::Arc::<[u8]>::from(raw),
+        std::sync::Arc::new(raw.to_vec()),
+        0..raw.len(),
         DwgVersion::AC24,
         object.raw_dwg_version.unwrap_or(DxfVersion::AC1032),
     );
