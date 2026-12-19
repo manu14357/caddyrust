@@ -1727,6 +1727,12 @@ impl<R: Read + Seek> DwgReader<R> {
             );
         }
 
+        // Before R2018 a multi-line attribute is stored as one attribute per
+        // line and a record of the whole text. A viewer draws the whole text.
+        if self.options.for_display && document.version < crate::types::DxfVersion::AC1032 {
+            crate::io::dxf::multiline_attributes::merge(&mut document);
+        }
+
         // 6. R2013+ (AC1027+): 3DSOLID / REGION / BODY ACIS geometry is not
         //    stored inline — it lives as SAB blobs in the AcDs (Autodesk Data
         //    Store) section. Extract those blobs and attach them, in document
