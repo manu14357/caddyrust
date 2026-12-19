@@ -471,7 +471,7 @@ enum FaceFont {
 }
 
 enum PreparedLabel {
-    Strokes(Vec<Vec<Vector3>>),
+    Strokes(super::shx::ShapeFont),
     TrueType(TtfRef),
 }
 
@@ -2004,9 +2004,7 @@ impl<'a> Compiler<'a> {
         }
         let produced = match self.font_for(style_name) {
             None => None,
-            Some(FaceFont::Shape(font)) => Some(PreparedLabel::Strokes(
-                super::text_draw::place_label(font, label),
-            )),
+            Some(FaceFont::Shape(font)) => Some(PreparedLabel::Strokes(font.clone())),
             Some(FaceFont::TrueType(font)) => Some(PreparedLabel::TrueType(font.clone())),
         };
         let Some(produced) = produced else {
@@ -2021,15 +2019,14 @@ impl<'a> Compiler<'a> {
         apply_face_color(&mut style.rgb, self.visual.face_color);
         let style = self.styles.share(style);
         match produced {
-            PreparedLabel::Strokes(chains) => {
-                for chain in chains {
-                    self.emit_plain(
-                        &world(anchor_transform, chain),
-                        &[],
-                        style.clone(),
-                        source.clone(),
-                    );
-                }
+            PreparedLabel::Strokes(font) => {
+                let strokes = &mut self.scene.strokes;
+                super::text_draw::place_label(
+                    &font,
+                    label,
+                    anchor_transform,
+                    |points| push_solid(strokes, points, &style, &source),
+                );
             }
             // A run without text shows nothing; a shape number has no
             // TrueType glyph either.
@@ -4759,6 +4756,35 @@ fn whole_pattern(
     }))
 }
 
+/// One continuous stroke, which takes `points` as they are. Nothing is drawn
+/// for a stroke without length.
+fn push_solid(
+    strokes: &mut Vec<Stroke>,
+    points: Vec<Vector3>,
+    style: &std::sync::Arc<super::scene::Style>,
+    source: &EntityRef,
+) {
+    let mut length = 0.0;
+    let drawn = points.windows(2).any(|pair| {
+        length += (pair[1] - pair[0]).length();
+        length > 1e-12
+    });
+    if !drawn {
+        return;
+    }
+    strokes.push(Stroke {
+        points,
+        closed: false,
+        dot: false,
+        style: style.clone(),
+        source: source.clone(),
+        path: DrawPath::Dedicated,
+        curves: Vec::new(),
+        pattern: None,
+        order: 0,
+    });
+}
+
 /// Returns the vertices of the dashes it emitted (0 for a continuous chain).
 ///
 /// With `patterns`, a curve whose pattern can be drawn stays one stroke that
@@ -6975,20 +7001,22 @@ pub fn glyph_run_strokes(run: &super::scene::GlyphRun) -> Vec<Stroke> {
         sheet: false,
     });
     let mut strokes = Vec::new();
-    for chain in super::text_draw::place_label(&super::stroke_font::font(), &label) {
-        let points: Vec<Vector3> = chain
-            .iter()
-            .map(|point| run.anchor + run.axis_x * point.x + run.axis_y * point.y)
-            .collect();
-        emit_chain(
-            &mut strokes,
-            &points,
-            &[],
-            style.clone(),
-            run.source.clone(),
-            DrawPath::Dedicated,
-            None,
-        );
-    }
+    let (x, y, o) = (run.axis_x, run.axis_y, run.anchor);
+    let onto_axes = Transform {
+        matrix: crate::types::Matrix4 {
+            m: [
+                [x.x, y.x, 0.0, o.x],
+                [x.y, y.y, 0.0, o.y],
+                [x.z, y.z, 0.0, o.z],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+        },
+    };
+    super::text_draw::place_label(
+        &super::stroke_font::font(),
+        &label,
+        &onto_axes,
+        |points| push_solid(&mut strokes, points, &style, &run.source),
+    );
     strokes
 }

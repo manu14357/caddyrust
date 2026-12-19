@@ -1,6 +1,6 @@
 //! Place SHX strokes for a single-line label.
 
-use crate::types::{Matrix3, Vector2, Vector3};
+use crate::types::{Matrix3, Transform, Vector3};
 
 use super::shx::ShapeFont;
 
@@ -21,7 +21,18 @@ pub(crate) struct GlyphLabel<'a> {
     pub upside_down: bool,
 }
 
-pub(crate) fn place_label(font: &ShapeFont, label: &GlyphLabel<'_>) -> Vec<Vec<Vector3>> {
+/// The strokes of a label, moved by the affine `transform`.
+///
+/// `each` takes the points of one pen stroke at a time. A drawing holds far
+/// more letters than anything else, so a stroke is allocated once, at its final
+/// size and place, and all steps from font units to the drawing are folded into
+/// one origin and two axes.
+pub(crate) fn place_label(
+    font: &ShapeFont,
+    label: &GlyphLabel<'_>,
+    transform: &Transform,
+    mut each: impl FnMut(Vec<Vector3>),
+) {
     let width_factor = if label.width_factor == 0.0 {
         1.0
     } else {
@@ -33,39 +44,37 @@ pub(crate) fn place_label(font: &ShapeFont, label: &GlyphLabel<'_>) -> Vec<Vec<V
     } else {
         1.0
     };
-    let mut cursor = 0.0;
-    let mut local = Vec::new();
-    if let Some(number) = label.shape_number {
-        let (strokes, advance) = font
-            .glyph_by_name(label.text)
+    let named = label.shape_number.map(|number| {
+        font.glyph_by_name(label.text)
             .filter(|_| !font.contains_number(number) && !label.text.is_empty())
-            .unwrap_or_else(|| font.glyph(number));
-        push_strokes(&mut local, strokes, cursor, width_factor);
-        cursor += advance * width_factor;
+            .unwrap_or_else(|| font.glyph(number))
+    });
+    let letters = label
+        .text
+        .chars()
+        .filter(|&ch| label.shape_number.is_none() && ch != '\r')
+        .map(|ch| font.glyph_for_char(ch));
+    let glyphs = named.into_iter().chain(letters);
+
+    let aligned = matches!(label.horizontal, 1 | 2 | 4);
+    let width = if aligned {
+        glyphs
+            .clone()
+            .fold(0.0, |width, (_, advance)| width + advance * width_factor)
     } else {
-        for ch in label.text.chars() {
-            if ch == '\r' {
-                continue;
-            }
-            let (strokes, advance) = font.glyph_for_char(ch);
-            push_strokes(&mut local, strokes, cursor, width_factor);
-            cursor += advance * width_factor;
-        }
-    }
+        0.0
+    };
     let mut shift_x = match label.horizontal {
-        1 | 4 => -cursor * 0.5,
-        2 => -cursor,
+        1 | 4 => -width * 0.5,
+        2 => -width,
         _ => 0.0,
     };
-    let mut shift_y = match label.vertical {
+    let shift_y = match label.vertical {
+        _ if label.horizontal == 4 => -above * 0.5,
         2 => -above * 0.5,
         3 => -above,
         _ => 0.0,
     };
-    if label.horizontal == 4 {
-        shift_x = -cursor * 0.5;
-        shift_y = -above * 0.5;
-    }
     if label.backward {
         shift_x = -shift_x;
     }
@@ -74,46 +83,29 @@ pub(crate) fn place_label(font: &ShapeFont, label: &GlyphLabel<'_>) -> Vec<Vec<V
     } else {
         label.insertion
     };
-    let basis = Matrix3::arbitrary_axis(label.normal);
-    let rotation = Matrix3::rotation_z(label.rotation);
-    let oblique = label.oblique.tan();
-    let upright = basis == Matrix3::identity();
-    local
-        .into_iter()
-        .map(|stroke| {
-            stroke
-                .into_iter()
-                .map(|point| {
-                    let mut x = point.x + shift_x;
-                    let mut y = point.y + shift_y;
-                    if label.backward {
-                        x = -x;
-                    }
-                    if label.upside_down {
-                        y = -y;
-                    }
-                    x += y * oblique;
-                    let turned = rotation * Vector3::new(x * unit, y * unit, 0.0);
-                    anchor + if upright { turned } else { basis * turned }
-                })
-                .collect()
-        })
-        .collect()
-}
+    // In font units: mirrored, then slanted, then scaled, turned and moved.
+    let plane = Matrix3::arbitrary_axis(label.normal) * Matrix3::rotation_z(label.rotation);
+    let mirror = |on: bool| if on { -unit } else { unit };
+    let right = transform.apply_rotation(plane * Vector3::new(mirror(label.backward), 0.0, 0.0));
+    let slant = label.oblique.tan();
+    let up = transform.apply_rotation(
+        plane * Vector3::new(mirror(label.upside_down) * slant, mirror(label.upside_down), 0.0),
+    );
+    let baseline = transform.apply(anchor) + up * shift_y;
+    let across = right * width_factor;
 
-fn push_strokes(
-    out: &mut Vec<Vec<Vector2>>,
-    strokes: &[Vec<Vector2>],
-    cursor: f64,
-    width_factor: f64,
-) {
-    for stroke in strokes {
-        out.push(
-            stroke
-                .iter()
-                .map(|point| Vector2::new(point.x * width_factor + cursor, point.y))
-                .collect(),
-        );
+    let mut cursor = 0.0;
+    for (strokes, advance) in glyphs {
+        let start = baseline + right * (cursor + shift_x);
+        for stroke in strokes {
+            each(
+                stroke
+                    .iter()
+                    .map(|point| start + across * point.x + up * point.y)
+                    .collect(),
+            );
+        }
+        cursor += advance * width_factor;
     }
 }
 
