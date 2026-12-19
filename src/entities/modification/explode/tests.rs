@@ -270,6 +270,26 @@ fn test_explode_leader() {
     assert!(matches!(&parts[0], EntityType::Line(_)));
 }
 
+/// The vertices of a leader are world coordinates, whatever way it faces.
+#[test]
+fn a_leader_seen_from_behind_stays_where_its_vertices_are() {
+    let mut leader = Leader::new();
+    leader.arrow_enabled = false;
+    leader.normal = Vector3::new(0.0, 0.0, -1.0);
+    leader.vertices = vec![Vector3::new(134.0, 421.0, 2.0), Vector3::new(150.0, 485.0, 2.0)];
+    let parts = EntityType::Leader(leader.clone()).explode();
+    let [EntityType::LwPolyline(line)] = parts.as_slice() else {
+        panic!("one polyline expected: {parts:?}");
+    };
+    let to_world = Matrix3::arbitrary_axis(line.normal);
+    let points: Vec<Vector3> = line
+        .vertices
+        .iter()
+        .map(|v| to_world * Vector3::new(v.location.x, v.location.y, line.elevation))
+        .collect();
+    assert_eq!(points, leader.vertices);
+}
+
 #[test]
 fn test_explode_standard_mline_emits_style_elements() {
     let mline = MLine::from_points(&[Vector3::ZERO, Vector3::new(10.0, 0.0, 0.0)]);
@@ -581,10 +601,13 @@ fn test_explode_mtext_uses_tilted_normal_axes() {
         })
         .collect();
     assert_eq!(texts.len(), 2);
-    assert!(texts
+    // TEXT keeps its position in the plane of its normal.
+    let in_space: Vec<Vector3> = texts
         .iter()
-        .all(|text| text.insertion_point.y.abs() < 1e-12));
-    assert!(texts[1].insertion_point.z > texts[0].insertion_point.z);
+        .map(|text| Matrix3::arbitrary_axis(text.normal) * text.insertion_point)
+        .collect();
+    assert!(in_space.iter().all(|point| point.y.abs() < 1e-12));
+    assert!(in_space[1].z > in_space[0].z);
     assert_eq!(texts[0].normal, Vector3::new(0.0, 1.0, 0.0));
 }
 

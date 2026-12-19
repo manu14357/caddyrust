@@ -25,7 +25,7 @@ pub(super) fn wrap_paragraph(text: &str, width: f64, char_width: f64) -> Vec<Str
     lines
 }
 
-pub(super) fn mtext_axes(mtext: &MText) -> (Vector3, Vector3) {
+pub(crate) fn mtext_axes(mtext: &MText) -> (Vector3, Vector3) {
     let normal = if mtext.normal.length_squared() > 1e-20 {
         mtext.normal.normalize()
     } else {
@@ -107,6 +107,8 @@ pub(super) fn explode_mtext(mtext: &MText) -> Vec<EntityType> {
         .map(|direction| direction.y.atan2(direction.x))
         .unwrap_or(mtext.rotation);
     let (x_axis, y_axis) = mtext_axes(mtext);
+    // MTEXT keeps its position in space, TEXT in the plane of its normal.
+    let to_plane = Matrix3::arbitrary_axis(mtext.normal).transpose();
     let column_width = (mtext.rectangle_width + mtext.column_data.gutter).max(0.0);
     let horizontal = match column {
         0 => TextHorizontalAlignment::Left,
@@ -126,8 +128,8 @@ pub(super) fn explode_mtext(mtext: &MText) -> Vec<EntityType> {
             EntityType::Text(Text {
                 common: inherit_common(&mtext.common),
                 value: line,
-                insertion_point: point,
-                alignment_point: (column != 0).then_some(point),
+                insertion_point: to_plane * point,
+                alignment_point: (column != 0).then_some(to_plane * point),
                 height,
                 rotation,
                 width_factor: 1.0,
@@ -160,6 +162,7 @@ pub(super) fn explode_formatted_mtext(
             1.0
         };
     let (x_axis, y_axis) = mtext_axes(mtext);
+    let to_plane = Matrix3::arbitrary_axis(mtext.normal).transpose();
     let column_width = (mtext.rectangle_width + mtext.column_data.gutter).max(0.0);
     let mut result = Vec::new();
     for (paragraph_index, paragraph) in document.paragraphs.iter().enumerate() {
@@ -189,7 +192,7 @@ pub(super) fn explode_formatted_mtext(
             let mut text = Text {
                 common: inherit_common(&mtext.common),
                 value,
-                insertion_point: point,
+                insertion_point: to_plane * point,
                 alignment_point: None,
                 height,
                 rotation,

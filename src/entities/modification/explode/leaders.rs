@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn explode_leader(leader: &Leader) -> Vec<EntityType> {
+pub(crate) fn explode_leader(leader: &Leader) -> Vec<EntityType> {
     let n = leader.vertices.len();
     if n < 2 {
         return Vec::new();
@@ -34,7 +34,14 @@ pub(super) fn explode_leader(leader: &Leader) -> Vec<EntityType> {
             let mut polyline = LwPolyline::new();
             polyline.common = inherit_common(&leader.common);
             polyline.normal = leader.normal;
-            for point in path {
+            // A leader keeps its vertices in world coordinates, a polyline in
+            // the plane of its normal.
+            let to_plane = Matrix3::arbitrary_axis(leader.normal).transpose();
+            for (index, point) in path.into_iter().enumerate() {
+                let point = to_plane * point;
+                if index == 0 {
+                    polyline.elevation = point.z;
+                }
                 polyline.add_point(Vector2::new(point.x, point.y));
             }
             result.push(EntityType::LwPolyline(polyline));

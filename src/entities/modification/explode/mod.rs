@@ -243,7 +243,9 @@ use leaders::*;
 use meshes::*;
 use modeler::*;
 use primitives::*;
+pub(crate) use leaders::explode_leader;
 pub(crate) use primitives::{nurbs_points, spline_points};
+pub(crate) use text::mtext_axes;
 use text::*;
 
 fn explode_mline(mline: &MLine) -> Vec<EntityType> {
