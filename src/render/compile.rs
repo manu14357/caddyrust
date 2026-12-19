@@ -2029,7 +2029,6 @@ impl<'a> Compiler<'a> {
     ) {
         let mut effective_label = self.effective_label(label, style_name);
         self.font_for(style_name);
-        effective_label.width_factor *= self.stand_in_width(style_name);
         if self.has_symbol_font(style_name) {
             let plain = super::text_draw::control_codes(&effective_label.text).0;
             effective_label.text = super::text_draw::symbols(&plain).into();
@@ -2256,11 +2255,15 @@ impl<'a> Compiler<'a> {
             let symbols = names.is_some_and(|names| {
                 names.into_iter().any(|name| super::text_draw::is_symbol_font(name))
             });
-            let width = names
-                .and_then(|names| names.into_iter().find(|name| !name.is_empty()))
-                .map_or(1.0, |name| super::text_draw::width_of_font(name));
-            self.stand_ins.insert(style_name.to_string(), StandIn { symbols, width });
-            Some(FaceFont::Shape(super::stroke_font::font()))
+            let mut font = super::stroke_font::font();
+            if !symbols {
+                font.widths = names
+                    .and_then(|names| names.into_iter().find(|name| !name.is_empty()))
+                    .and_then(|name| super::letter_widths::LetterWidths::of_font(name));
+            }
+            let exact = font.widths.is_some_and(|widths| widths.are_exact());
+            self.stand_ins.insert(style_name.to_string(), StandIn { symbols, exact });
+            Some(FaceFont::Shape(font))
         }
     }
 
@@ -2275,10 +2278,10 @@ impl<'a> Compiler<'a> {
         self.stand_ins.get(style_name).is_some_and(|font| font.symbols)
     }
 
-    /// How much wider than its own the built-in font sets text of this style,
-    /// to take the room of the missing font.
-    fn stand_in_width(&self, style_name: &str) -> f64 {
-        self.stand_ins.get(style_name).map_or(1.0, |font| font.width)
+    /// Whether the widths of the letters of this style are only a guess.
+    pub(super) fn guesses_widths(&mut self, style_name: &str) -> bool {
+        self.font_for(style_name);
+        self.stand_ins.get(style_name).is_some_and(|font| !font.exact)
     }
 
     fn load_style_font(&self, style: &crate::tables::TextStyle) -> Option<FaceFont> {
@@ -2497,8 +2500,7 @@ impl<'a> Compiler<'a> {
                 }
             })
             .unwrap_or(1.0);
-        self.font_for(&text.style);
-        let width_factor = entity_width * style_width * self.stand_in_width(&text.style);
+        let width_factor = entity_width * style_width;
         let fallback =
             crate::entities::text::estimated_width_in_heights(&text.value) * height * width_factor;
         let Some(face) = self.font_for(&text.style) else {
@@ -6031,8 +6033,8 @@ mod tests {
 struct StandIn {
     /// Tolerancing symbols in the place of letters.
     symbols: bool,
-    /// Width of its letters, as a factor of the built-in ones.
-    width: f64,
+    /// Its letter widths are known, so texts come out as wide as with it.
+    exact: bool,
 }
 
 /// A linetype mark that draws text or a shape.

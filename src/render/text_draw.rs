@@ -133,25 +133,6 @@ pub(crate) fn is_symbol_font(name: &str) -> bool {
     name.to_ascii_lowercase().contains("gdt")
 }
 
-/// Width of the letters of a common font, as a factor of the built-in ones.
-///
-/// Only paragraph text is saved with its width. From the widths of thousands
-/// of them; other fonts count as 1.
-pub(crate) fn width_of_font(name: &str) -> f64 {
-    let name = name.rsplit(['/', '\\']).next().unwrap_or(name).to_ascii_lowercase();
-    let name = name.split('.').next().unwrap_or(&name);
-    match name {
-        "txt" | "monotxt" => 1.2,
-        "simplex" => 1.4,
-        "romans" | "romand" | "romanc" | "romant" => 1.25,
-        "complex" => 1.3,
-        "isocp" | "isocp2" | "isocp3" => 0.86,
-        "arial" | "arialuni" => 1.1,
-        "arialn" => 0.91,
-        _ => 1.0,
-    }
-}
-
 /// `text`, written for a tolerancing font, in Unicode.
 pub(crate) fn symbols(text: &str) -> String {
     text.chars()
@@ -187,29 +168,65 @@ pub(crate) fn symbols(text: &str) -> String {
         .collect()
 }
 
-/// Strokes of a character in font units, its advance, and the factor that
-/// turns those units into text heights. What the font lacks comes from the
-/// built-in one.
-fn letter(font: &ShapeFont, ch: char) -> (&[Vec<Vector2>], f64, f64) {
-    let number = ch as u32;
-    let known = u16::try_from(number).is_ok_and(|number| font.contains_number(number));
+/// A character ready to draw. Distances are in text heights, at width factor 1.
+#[derive(Clone)]
+struct Letter<'f> {
+    /// In font units.
+    strokes: &'f [Vec<Vector2>],
+    /// How far the pen moves.
+    advance: f64,
+    /// Text heights to a font unit, upwards and along the text.
+    unit: f64,
+    across: f64,
+    /// From the pen to the origin of the strokes.
+    before: f64,
+}
+
+impl<'f> Letter<'f> {
+    /// `advance` is in font units.
+    fn new(strokes: &'f [Vec<Vector2>], advance: f64, unit: f64) -> Self {
+        Letter {
+            strokes,
+            advance: advance * unit,
+            unit,
+            across: unit,
+            before: 0.0,
+        }
+    }
+
+    /// The same character with another advance: stretched as far as it still
+    /// looks like itself, then set in the middle.
+    fn with_advance(mut self, advance: f64) -> Self {
+        let stretch = (advance / self.advance.max(1e-9)).clamp(0.75, 1.3);
+        self.before = (advance - self.advance * stretch) * 0.5;
+        self.across = self.unit * stretch;
+        self.advance = advance;
+        self
+    }
+}
+
+/// A character of a font. What the font lacks comes from the built-in one.
+fn letter(font: &ShapeFont, ch: char) -> Letter<'_> {
+    let known = u16::try_from(ch as u32).is_ok_and(|number| font.contains_number(number));
     if !known && super::stroke_font::stroke_font_has(ch) {
         let own = super::stroke_font::builtin();
         let (strokes, advance) = own.glyph_for_char(ch);
-        return (strokes, advance, 1.0 / own.above());
+        return Letter::new(strokes, advance, 1.0 / own.above());
     }
     let (strokes, advance) = font.glyph_for_char(ch);
-    (strokes, advance, 1.0 / font.above())
+    let letter = Letter::new(strokes, advance, 1.0 / font.above());
+    match &font.widths {
+        Some(widths) => {
+            let advance = widths.advance(ch, letter.advance);
+            letter.with_advance(advance)
+        }
+        None => letter,
+    }
 }
 
 /// How far the pen moves over `text`, in text heights at width factor 1.
 pub(crate) fn advance_in_heights(font: &ShapeFont, text: &str) -> f64 {
-    text.chars()
-        .map(|ch| {
-            let (_, advance, unit) = letter(font, ch);
-            advance * unit
-        })
-        .sum()
+    text.chars().map(|ch| letter(font, ch).advance).sum()
 }
 
 /// The strokes of a label, moved by the affine `transform`.
@@ -239,7 +256,7 @@ pub(crate) fn place_label(
             .glyph_by_name(&label.text)
             .filter(|_| !font.contains_number(number) && !label.text.is_empty())
             .unwrap_or_else(|| font.glyph(number));
-        (strokes, advance, 1.0 / font.above())
+        Letter::new(strokes, advance, 1.0 / font.above())
     });
     let (text, rules) = if label.shape_number.is_some() {
         (Cow::Borrowed(""), Vec::new())
@@ -254,7 +271,7 @@ pub(crate) fn place_label(
         1 | 2 | 4 => {
             glyphs
                 .clone()
-                .fold(0.0, |width, (_, advance, unit)| width + advance * unit)
+                .fold(0.0, |width, letter| width + letter.advance)
                 * width_factor
         }
         _ => 0.0,
@@ -304,20 +321,19 @@ pub(crate) fn place_label(
         plane * Vector3::new(mirror(label.upside_down) * slant, mirror(label.upside_down), 0.0),
     );
     let baseline = transform.apply(anchor) + up * shift_y;
-    let across = right * width_factor;
 
     let mut cursor = 0.0;
     let mut stops = Vec::new();
-    for (strokes, advance, unit) in glyphs {
-        let start = baseline + right * (cursor + shift_x);
-        let (x, y) = (across * unit, up * unit);
-        for stroke in strokes {
+    for letter in glyphs {
+        let start = baseline + right * (cursor + shift_x + letter.before * width_factor);
+        let (x, y) = (right * (letter.across * width_factor), up * letter.unit);
+        for stroke in letter.strokes {
             each(stroke.iter().map(|point| start + x * point.x + y * point.y).collect());
         }
         if !rules.is_empty() {
             stops.push(cursor);
         }
-        cursor += advance * unit * width_factor;
+        cursor += letter.advance * width_factor;
     }
     stops.push(cursor);
     for (rule, from, to) in rules {
@@ -330,13 +346,13 @@ pub(crate) fn place_label(
 }
 
 /// Width from the pen's start to the right edge of the last ink, in heights.
-fn ink_width<'f>(glyphs: impl Iterator<Item = (&'f [Vec<Vector2>], f64, f64)>) -> f64 {
+fn ink_width<'f>(glyphs: impl Iterator<Item = Letter<'f>>) -> f64 {
     let (mut cursor, mut ink) = (0.0_f64, 0.0_f64);
-    for (strokes, advance, unit) in glyphs {
-        for point in strokes.iter().flatten() {
-            ink = ink.max(cursor + point.x * unit);
+    for letter in glyphs {
+        for point in letter.strokes.iter().flatten() {
+            ink = ink.max(cursor + letter.before + point.x * letter.across);
         }
-        cursor += advance * unit;
+        cursor += letter.advance;
     }
     ink
 }

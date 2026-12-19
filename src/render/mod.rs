@@ -28,6 +28,7 @@ mod external;
 #[cfg(feature = "gpu")]
 mod gpu;
 mod hatch_fill;
+mod letter_widths;
 mod metafile;
 mod mtext_layout;
 mod pdf_page;

@@ -141,22 +141,24 @@ impl Compiler<'_> {
             .collect()
     }
 
-    /// The layout of `mtext` in the font that draws it. Where that only stands
-    /// in for a missing font, its letters are widened or narrowed until the
+    /// The layout of `mtext` in the font that draws it. Where that stands in
+    /// for a font of unknown letter widths, its letters are widened or narrowed until the
     /// text takes the room it was saved with.
     fn fitted_layout(&mut self, mtext: &MText, style_width: f64) -> Layout {
         let mut measure = |text: &str| self.advance(&mtext.style, text);
         let natural = lay_out(mtext, style_width, 1.0, &mut measure);
         let (width, height) = (mtext.extents_width, mtext.extents_height);
         let in_bounds = |factor: f64| factor.is_finite() && (0.4..=2.0).contains(&factor);
-        let wanted = width / natural.width;
-        if !in_bounds(wanted) || !self.is_stand_in(&mtext.style) {
+        // The saved width ends with the last letter, not with the gap after it.
+        let gap = 0.2 * mtext.height * style_width;
+        let wanted = (width + gap) / natural.width;
+        if width <= 0.0 || !in_bounds(wanted) || !self.guesses_widths(&mtext.style) {
             return natural;
         }
         let mut measure = |text: &str| self.advance(&mtext.style, text);
         let off = |layout: &Layout| {
             (layout.height - height).abs() / height.max(1e-9)
-                + (layout.width - width).abs() / width
+                + (layout.width - gap - width).abs() / width
         };
         if !natural.wrapped && (height <= 0.0 || (natural.height / height - 1.0).abs() < 0.2) {
             let fitted = lay_out(mtext, style_width, wanted, &mut measure);

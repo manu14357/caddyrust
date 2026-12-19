@@ -160,7 +160,7 @@ fn letters_of_a_missing_font_take_the_room_the_text_was_saved_with() {
     let mut doc = CadDocument::new();
     let mut style = TextStyle::new("NOTES");
     style.set_handle(doc.allocate_handle());
-    style.font_file = "TXT".to_string();
+    style.font_file = "company.shx".to_string();
     style.width_factor = 0.7;
     doc.text_styles.add(style).unwrap();
     let mut saved = mtext("ABCDEFGH", AttachmentPoint::TopLeft);
@@ -186,9 +186,11 @@ fn the_built_in_font_takes_the_room_of_the_font_it_stands_in_for() {
         let [left, _, right, _] = bounds(&compile(&doc, &CompileOptions::default()));
         right - left
     };
-    let own = width("no-such-font.shx");
-    assert!(near(width("C:\\fonts\\TXT.SHX") / own, 1.2, 1e-6));
-    assert!(near(width("simplex") / own, 1.4, 1e-6));
+    // Eight letters, each as wide as the text is high, less the last gap.
+    let txt = width("C:\\fonts\\TXT.SHX");
+    assert!(near(txt, 7.8, 0.15), "{txt}");
+    let simplex = width("simplex.shx");
+    assert!(near(simplex, (18.0 + 4.0 * 21.0 + 19.0 + 18.0 + 22.0) / 21.0 - 0.2, 0.2), "{simplex}");
 }
 
 #[test]

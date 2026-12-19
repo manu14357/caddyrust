@@ -12,12 +12,16 @@ use foldhash::{HashMap, HashMapExt};
 
 use crate::types::Vector2;
 
+use super::letter_widths::LetterWidths;
+
 #[derive(Clone, Debug)]
 pub(crate) struct ShapeFont {
     above: f64,
     /// Shared, so the copies of one font also share the shapes drawn so far.
     shapes: Arc<HashMap<u16, ShapeDef>>,
     names: Arc<HashMap<String, u16>>,
+    /// Widths of the font this one stands in for.
+    pub(super) widths: Option<LetterWidths>,
 }
 
 #[derive(Clone, Debug)]
@@ -70,6 +74,7 @@ impl ShapeFont {
             above,
             shapes: Arc::new(shapes),
             names: Arc::new(names),
+            widths: None,
         }
     }
 
@@ -158,6 +163,7 @@ fn parse_shp(text: &str) -> Option<ShapeFont> {
         above,
         shapes: Arc::new(shapes),
         names: Arc::new(names),
+        widths: None,
     })
 }
 
@@ -236,6 +242,7 @@ pub(super) fn parse_shx(data: &[u8]) -> Option<ShapeFont> {
         above,
         shapes: Arc::new(shapes),
         names: Arc::new(names),
+        widths: None,
     })
 }
 
