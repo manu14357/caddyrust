@@ -61,7 +61,8 @@ fn main() -> caddyrust::Result<()> {
 
 These are the fastest settings. `DwgReadOptions::display()` leaves out data that
 is only needed to save the drawing again, so do not write a document read with
-it. `curves: false` gives polylines only, without the exact curves.
+it. `DxfReaderConfiguration::display()` does the same for DXF. `curves: false`
+gives polylines only, without the exact curves.
 
 ## Cargo features
 
@@ -79,7 +80,7 @@ name only the ones you need; an empty list reads and writes DWG and DXF.
 
 ```toml
 [dependencies]
-caddyrust = { version = "0.1", default-features = false, features = ["render"] }
+caddyrust = { version = "0.2", default-features = false, features = ["render"] }
 ```
 
 Without `parallel`, a drawing is read on the calling thread and Rayon is left
@@ -128,34 +129,31 @@ version. By default, R11/R12 documents are written as DXF R13 or later. See the
 
 ## Benchmarks
 
-Measured on 16 December 2026 on an Intel Core i7-13620H with Windows 11, over 60
+Measured on 19 December 2026 on an Intel Core i7-13620H with Windows 11, over 60
 production DWG files from 0.02 to 84 MB, AutoCAD 2000 to 2018 formats. The files
 are private, so they are not part of this repository.
 
 ### Library
 
-Native release build, one thread, best of several runs; milliseconds. "Previous"
-is the first version in this repository (commit `87f6c85`), "improved" the
-current one. Reading is the whole DWG file; compiling is model space.
+Native release build, one thread; milliseconds. Each time is the best of several
+runs, and the two versions were measured in turn, twice each. Reading is the
+whole DWG file; compiling is model space.
 
-| File size | Drawings | Read, median: previous → improved | Compile, median: previous → improved | Both, sum over the drawings |
+| File size | Drawings | Read, median: 0.1 → 0.2 | Compile, median: 0.1 → 0.2 | Both, sum over the drawings |
 | --- | ---: | ---: | ---: | ---: |
-| under 0.25 MB | 17 | 5.1 → 4.7 | 7.7 → 4.9 | 186 → 141 |
-| 0.25 to 1 MB | 28 | 6.9 → 6.2 | 4.2 → 2.5 | 630 → 308 |
-| 1 to 5 MB | 9 | 50.8 → 46.5 | 23.8 → 19.7 | 9,637 → 1,200 |
-| 5 to 25 MB | 5 | 268.7 → 231.9 | 395.2 → 191.4 | 3,181 → 1,838 |
-| over 25 MB | 1 | 511.1 → 480.9 | model space is empty | 511 → 481 |
-| **All** | **60** | | | **14,145 → 3,968 (3.6×)** |
+| under 0.25 MB | 17 | 4.6 → 3.6 | 4.7 → 2.3 | 139 → 94 |
+| 0.25 to 1 MB | 28 | 6.2 → 4.0 | 2.4 → 1.6 | 301 → 208 |
+| 1 to 5 MB | 9 | 44.7 → 31.8 | 18.8 → 14.8 | 1,190 → 625 |
+| 5 to 25 MB | 5 | 237 → 171 | 180 → 119 | 1,810 → 1,306 |
+| over 25 MB | 1 | 464 → 309 | model space is empty | 464 → 309 |
+| **All** | **60** | | | **3,904 → 2,542 (1.5×)** |
 
-In all, reading is 1.2 times as fast (3,181 → 2,637 ms) and compiling 8.2 times
-(10,964 → 1,331 ms). Most of the compile time saved is in drawings with 3D
-solids, which no longer have their faces meshed when only their edges are
-drawn; for a drawing without solids expect up to about twice the speed.
+Version 0.1 was itself 3.6 times as fast as the first version in this
+repository (commit `87f6c85`), most of that in drawings with 3D solids.
 
-Both versions compile for a 2D viewer. The improved one uses two options that
-the previous one did not have: `DwgReadOptions::display()`, which skips data only
-needed to save the file again, and `CompileOptions::curves: false`, which leaves
-out exact curves next to the polylines.
+The benchmark reads with `DwgReadOptions::display()`, which skips data only
+needed to save the file again, and compiles with `CompileOptions::curves: false`,
+which leaves out exact curves next to the polylines.
 
 To run it on your own drawings:
 
