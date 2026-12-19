@@ -49,6 +49,30 @@ impl ShapeFont {
         parse_shp(&text)
     }
 
+    /// A font of shapes that are drawn already: number, name, strokes and
+    /// advance of each.
+    pub(crate) fn from_drawn(
+        above: f64,
+        shapes: impl Iterator<Item = (u16, String, Vec<Vec<Vector2>>, f64)>,
+    ) -> Self {
+        let mut names = HashMap::new();
+        let shapes = shapes
+            .map(|(number, name, strokes, advance)| {
+                names.insert(name.to_ascii_uppercase(), number);
+                let shape = ShapeDef {
+                    codes: Vec::new(),
+                    drawn: OnceLock::from((strokes, advance)),
+                };
+                (number, shape)
+            })
+            .collect();
+        ShapeFont {
+            above,
+            shapes: Arc::new(shapes),
+            names: Arc::new(names),
+        }
+    }
+
     pub(crate) fn above(&self) -> f64 {
         if self.above > 0.0 {
             self.above

@@ -7,12 +7,12 @@
 
 use std::sync::OnceLock;
 
-use super::shx::{parse_shx, ShapeFont};
+use super::shx::ShapeFont;
 
 const ABOVE: u8 = 72;
 const BELOW: u8 = 20;
 
-/// Compiled `acadrust.shx` bytes.
+/// The built-in font as compiled SHX bytes, its points rounded to font units.
 ///
 /// The renderer draws text with this font when a style's SHX or TrueType file
 /// is not available. The same bytes can be written out for another program.
@@ -43,20 +43,31 @@ pub(crate) fn font() -> ShapeFont {
 
 pub(super) fn builtin() -> &'static ShapeFont {
     static FONT: OnceLock<ShapeFont> = OnceLock::new();
-    FONT.get_or_init(|| parse_shx(caddyrust_shx()).expect("caddyrust stroke font"))
+    FONT.get_or_init(|| {
+        let glyphs = glyphs().into_iter().map(|glyph| {
+            let strokes = glyph.strokes.iter().map(|stroke| {
+                stroke.iter().map(|&(x, y)| crate::types::Vector2::new(x, y)).collect()
+            });
+            (glyph.number, glyph.name, strokes.collect(), glyph.advance as f64)
+        });
+        ShapeFont::from_drawn(f64::from(ABOVE), glyphs)
+    })
 }
+
+/// In font units. The compiled font rounds them, the renderer does not.
+type Point = (f64, f64);
 
 #[derive(Clone)]
 struct Glyph {
     number: u16,
     name: String,
     advance: i32,
-    strokes: Vec<Vec<(i32, i32)>>,
+    strokes: Vec<Vec<Point>>,
 }
 
 struct Pen {
-    strokes: Vec<Vec<(i32, i32)>>,
-    cur: Vec<(i32, i32)>,
+    strokes: Vec<Vec<Point>>,
+    cur: Vec<Point>,
 }
 
 impl Pen {
@@ -74,7 +85,7 @@ impl Pen {
 
     fn ln(&mut self, x: f64, y: f64) {
         let point = pt(x, y);
-        if self.cur.last() != Some(&point) {
+        if self.cur.last().is_none_or(|last| distance(*last, point) > 1e-6) {
             self.cur.push(point);
         }
     }
@@ -125,7 +136,6 @@ impl Pen {
             self.ln(x3, y3);
             return;
         };
-        let (x0, y0) = (x0 as f64, y0 as f64);
         for step in 1..=14 {
             let t = step as f64 / 14.0;
             let u = 1.0 - t;
@@ -135,33 +145,69 @@ impl Pen {
         }
     }
 
-    /// Tight spiral. At drawing size the lineweight closes it into a dot.
+    /// Small ring. At drawing size the lineweight closes it into a dot.
     fn blob(&mut self, cx: f64, cy: f64, r: f64) {
         self.break_stroke();
-        self.cur.push(pt(cx, cy));
-        for step in 1..=20 {
-            let t = step as f64 / 20.0;
-            let angle = t * std::f64::consts::TAU * 1.65;
-            self.ln(cx + r * t * angle.cos(), cy + r * t * angle.sin());
+        let r = r * 0.75;
+        for step in 0..=8 {
+            let angle = step as f64 * std::f64::consts::FRAC_PI_4;
+            self.ln(cx + r * angle.cos(), cy + r * angle.sin());
         }
+        self.break_stroke();
     }
 
     fn break_stroke(&mut self) {
         if self.cur.len() >= 2 {
-            self.strokes.push(std::mem::take(&mut self.cur));
+            let drawn = std::mem::take(&mut self.cur);
+            self.strokes.push(without_spare_points(&drawn));
         } else {
             self.cur.clear();
         }
     }
 
-    fn finish(mut self) -> Vec<Vec<(i32, i32)>> {
+    fn finish(mut self) -> Vec<Vec<Point>> {
         self.break_stroke();
         self.strokes
     }
 }
 
-fn pt(x: f64, y: f64) -> (i32, i32) {
-    (x.round() as i32, y.round() as i32)
+fn pt(x: f64, y: f64) -> Point {
+    (x, y)
+}
+
+fn distance(a: Point, b: Point) -> f64 {
+    (a.0 - b.0).hypot(a.1 - b.1)
+}
+
+/// How far a letter may be off its exact curve, in font units: not a pixel
+/// for letters of 600 pixels.
+const CURVE_TOLERANCE: f64 = 0.1;
+
+/// `points` without those that lie on the line between their neighbours. A
+/// drawing repeats each letter thousands of times, so every point counts.
+fn without_spare_points(points: &[Point]) -> Vec<Point> {
+    let mut keep = vec![false; points.len()];
+    keep[0] = true;
+    keep[points.len() - 1] = true;
+    let mut open = vec![(0, points.len() - 1)];
+    while let Some((from, to)) = open.pop() {
+        let (a, b) = (points[from], points[to]);
+        let length = distance(a, b);
+        let off = |p: Point| {
+            if length < 1e-9 {
+                distance(a, p)
+            } else {
+                ((b.0 - a.0) * (p.1 - a.1) - (b.1 - a.1) * (p.0 - a.0)).abs() / length
+            }
+        };
+        let farthest = (from + 1..to).max_by(|&i, &j| off(points[i]).total_cmp(&off(points[j])));
+        if let Some(at) = farthest.filter(|&at| off(points[at]) > CURVE_TOLERANCE) {
+            keep[at] = true;
+            open.push((from, at));
+            open.push((at, to));
+        }
+    }
+    points.iter().zip(keep).filter_map(|(point, keep)| keep.then_some(*point)).collect()
 }
 
 /// Capital S. The upper bowl starts at the upper-right terminal and runs
@@ -1652,18 +1698,15 @@ fn accented(bases: &[Glyph]) -> Vec<Glyph> {
         .collect()
 }
 
-fn is_tittle(stroke: &[(i32, i32)]) -> bool {
-    let min_y = stroke.iter().map(|point| point.1).min().unwrap_or(0);
-    let max_y = stroke.iter().map(|point| point.1).max().unwrap_or(0);
-    let min_x = stroke.iter().map(|point| point.0).min().unwrap_or(0);
-    let max_x = stroke.iter().map(|point| point.0).max().unwrap_or(0);
-    min_y >= 52 && max_y - min_y <= 22 && max_x - min_x <= 22
+fn is_tittle(stroke: &Vec<Point>) -> bool {
+    let (min_x, max_x, min_y, max_y) = ink_bounds(std::slice::from_ref(stroke));
+    min_y >= 52.0 && max_y - min_y <= 22.0 && max_x - min_x <= 22.0
 }
 
-fn add_mark(strokes: &mut Vec<Vec<(i32, i32)>>, mark: Mark) {
+fn add_mark(strokes: &mut Vec<Vec<Point>>, mark: Mark) {
     let (min_x, max_x, min_y, max_y) = ink_bounds(strokes);
-    let cx = (min_x + max_x) as f64 * 0.5;
-    let high = max_y >= 64;
+    let cx = (min_x + max_x) * 0.5;
+    let high = max_y >= 64.0;
     let mut pen = Pen::new();
     match mark {
         Mark::Acute => {
@@ -1697,23 +1740,23 @@ fn add_mark(strokes: &mut Vec<Vec<(i32, i32)>>, mark: Mark) {
             pen.earc(cx, y, 6.5, 6.5, 0.0, 360.0);
         }
         Mark::Cedilla => {
-            let y = min_y as f64;
+            let y = min_y;
             pen.mv(cx, y + 2.0);
             pen.bez(cx, y - 16.0, cx - 14.0, y - 18.0, cx - 8.0, y - 8.0);
         }
         Mark::Stroke => {
-            pen.mv(min_x as f64 - 1.0, min_y as f64 + 8.0);
-            pen.ln(max_x as f64 + 1.0, max_y as f64 - 6.0);
+            pen.mv(min_x - 1.0, min_y + 8.0);
+            pen.ln(max_x + 1.0, max_y - 6.0);
         }
     }
     strokes.extend(pen.finish());
 }
 
-fn ink_bounds(strokes: &[Vec<(i32, i32)>]) -> (i32, i32, i32, i32) {
-    let mut min_x = i32::MAX;
-    let mut max_x = i32::MIN;
-    let mut min_y = i32::MAX;
-    let mut max_y = i32::MIN;
+fn ink_bounds(strokes: &[Vec<Point>]) -> (f64, f64, f64, f64) {
+    let mut min_x = f64::MAX;
+    let mut max_x = f64::MIN;
+    let mut min_y = f64::MAX;
+    let mut max_y = f64::MIN;
     for stroke in strokes {
         for (x, y) in stroke {
             min_x = min_x.min(*x);
@@ -1722,8 +1765,8 @@ fn ink_bounds(strokes: &[Vec<(i32, i32)>]) -> (i32, i32, i32, i32) {
             max_y = max_y.max(*y);
         }
     }
-    if min_x == i32::MAX {
-        (0, 0, 0, 0)
+    if min_x == f64::MAX {
+        (0.0, 0.0, 0.0, 0.0)
     } else {
         (min_x, max_x, min_y, max_y)
     }
@@ -1757,17 +1800,9 @@ fn scale_glyph(src: &Glyph, ch: char, sx: f64, sy: f64, ox: f64, oy: f64, advanc
         .strokes
         .iter()
         .map(|stroke| {
-            stroke
-                .iter()
-                .map(|(x, y)| pt(ox + *x as f64 * sx, oy + *y as f64 * sy))
-                .fold(Vec::new(), |mut acc, point| {
-                    if acc.last() != Some(&point) {
-                        acc.push(point);
-                    }
-                    acc
-                })
+            let scaled: Vec<Point> = stroke.iter().map(|(x, y)| (ox + x * sx, oy + y * sy)).collect();
+            without_spare_points(&scaled)
         })
-        .filter(|stroke| stroke.len() >= 2)
         .collect();
     Glyph {
         number: ch as u16,
@@ -1791,10 +1826,16 @@ fn fraction(top: &Glyph, bottom: &Glyph, ch: char) -> Glyph {
     upper
 }
 
-fn encode_shx() -> Vec<u8> {
+/// Every glyph once, by number.
+fn glyphs() -> Vec<Glyph> {
     let mut glyphs = library();
     glyphs.sort_by_key(|glyph| glyph.number);
     glyphs.dedup_by_key(|glyph| glyph.number);
+    glyphs
+}
+
+fn encode_shx() -> Vec<u8> {
+    let glyphs = glyphs();
     let mut out = b"AutoCAD-86 shapes 1.0\r\n".to_vec();
     out.push(0x1A);
     out.extend_from_slice(&((glyphs.len() + 1) as u16).to_le_bytes());
@@ -1824,9 +1865,12 @@ fn encode_codes(glyph: &Glyph) -> Vec<u8> {
             continue;
         }
         codes.push(2);
-        displace(&mut codes, &mut x, &mut y, stroke[0].0, stroke[0].1);
+        let whole = |point: Point| (point.0.round() as i32, point.1.round() as i32);
+        let start = whole(stroke[0]);
+        displace(&mut codes, &mut x, &mut y, start.0, start.1);
         codes.push(1);
-        for point in &stroke[1..] {
+        for &point in &stroke[1..] {
+            let point = whole(point);
             displace(&mut codes, &mut x, &mut y, point.0, point.1);
         }
     }
