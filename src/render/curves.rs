@@ -202,7 +202,7 @@ pub(crate) fn boundary_curves(hatch: &Hatch, path: &crate::entities::BoundaryPat
                         .iter()
                         .map(|point| Vector3::new(point.x, point.y, hatch.elevation))
                         .collect();
-                    curves.extend(fit_cubics(&points, spline.periodic));
+                    curves.extend(bezier_curves(edge_fit_cubics(spline, &points)));
                 }
             }
         }
@@ -288,20 +288,23 @@ pub(crate) fn path_ring(hatch: &Hatch, path: &crate::entities::BoundaryPath) -> 
                 }
             }
             crate::entities::BoundaryEdge::Spline(spline) => {
-                let source: Vec<Vector3> = if spline.fit_points.len() >= 2 {
-                    spline
-                        .fit_points
-                        .iter()
-                        .map(|point| Vector3::new(point.x, point.y, hatch.elevation))
-                        .collect()
+                let place = |x: f64, y: f64| Vector3::new(x, y, hatch.elevation);
+                let points = if spline.control_points.len() >= 2 {
+                    let control: Vec<Vector3> =
+                        spline.control_points.iter().map(|point| place(point.x, point.y)).collect();
+                    let weights: Vec<f64> = if spline.rational {
+                        spline.control_points.iter().map(|point| point.z).collect()
+                    } else {
+                        Vec::new()
+                    };
+                    let degree = usize::try_from(spline.degree).unwrap_or(3).max(1);
+                    crate::entities::explode::nurbs_points(degree, &control, &weights, &spline.knots, 16)
                 } else {
-                    spline
-                        .control_points
-                        .iter()
-                        .map(|point| Vector3::new(point.x, point.y, hatch.elevation))
-                        .collect()
+                    let fit: Vec<Vector3> =
+                        spline.fit_points.iter().map(|point| place(point.x, point.y)).collect();
+                    crate::entities::spline::sample_cubics(&edge_fit_cubics(spline, &fit), 16)
                 };
-                for point in source {
+                for point in points {
                     push_unique(&mut raw, point);
                 }
             }
@@ -378,7 +381,7 @@ fn arc_points_stepped(
     points
 }
 
-fn arc_points_xy(
+pub(super) fn arc_points_xy(
     center: Vector2,
     radius_x: f64,
     radius_y: f64,
@@ -529,7 +532,7 @@ pub(crate) fn spline_curves(spline: &Spline) -> Vec<Curve> {
             &spline.knots,
         )
     } else {
-        fit_cubics(&spline.fit_points, spline.flags.closed)
+        bezier_curves(spline.fit_cubics())
     };
     if spline.flags.closed {
         close_gap(&mut curves);
@@ -1688,41 +1691,29 @@ fn de_casteljau(points: &[[f64; 4]], t: f64) -> [f64; 4] {
     row[0]
 }
 
-fn fit_cubics(points: &[Vector3], closed: bool) -> Vec<Curve> {
-    if points.len() < 2 {
-        return Vec::new();
-    }
-    if points.len() == 2 {
-        return vec![Curve::Line {
-            start: points[0],
-            end: points[1],
-        }];
-    }
-    let count = points.len();
-    let segments = if closed { count } else { count - 1 };
-    let mut curves = Vec::with_capacity(segments);
-    for index in 0..segments {
-        let p1 = points[index % count];
-        let p2 = points[(index + 1) % count];
-        let p0 = if index == 0 && !closed {
-            p1 * 2.0 - points[1]
-        } else {
-            points[(index + count - 1) % count]
-        };
-        let p3 = if index + 1 == segments && !closed {
-            p2 * 2.0 - points[count - 2]
-        } else {
-            points[(index + 2) % count]
-        };
-        curves.push(Curve::Cubic {
-            p0: p1,
-            p1: p1 + (p2 - p0) / 6.0,
-            p2: p2 - (p3 - p1) / 6.0,
-            p3: p2,
+fn bezier_curves(pieces: Vec<[Vector3; 4]>) -> Vec<Curve> {
+    pieces
+        .into_iter()
+        .map(|[p0, p1, p2, p3]| Curve::Cubic {
+            p0,
+            p1,
+            p2,
+            p3,
             weights: [1.0; 4],
-        });
-    }
-    curves
+        })
+        .collect()
+}
+
+/// The curve of a hatch edge that only has fit points, given as `points`.
+fn edge_fit_cubics(edge: &crate::entities::SplineEdge, points: &[Vector3]) -> Vec<[Vector3; 4]> {
+    let flat = |tangent: Vector2| Vector3::new(tangent.x, tangent.y, 0.0);
+    crate::entities::spline::fit_point_cubics(
+        points,
+        0,
+        flat(edge.start_tangent),
+        flat(edge.end_tangent),
+        edge.periodic,
+    )
 }
 
 fn close_gap(curves: &mut Vec<Curve>) {

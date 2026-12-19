@@ -368,6 +368,18 @@ impl Spline {
         })
     }
 
+    /// The smooth curve through the fit points, as one cubic Bézier per pair of
+    /// neighbouring points (see [`fit_point_cubics`]).
+    pub(crate) fn fit_cubics(&self) -> Vec<[Vector3; 4]> {
+        fit_point_cubics(
+            &self.fit_points,
+            self.knot_parameterization,
+            self.begin_tangent,
+            self.end_tangent,
+            self.flags.closed,
+        )
+    }
+
     /// Get the number of control points
     pub fn control_point_count(&self) -> usize {
         self.control_points.len()
@@ -387,6 +399,108 @@ impl Spline {
     pub fn add_knot(&mut self, knot: f64) {
         self.knots.push(knot);
     }
+}
+
+/// The C2 cubic through `points`, as AutoCAD draws a fit-point spline: one
+/// Bézier per pair of neighbouring points.
+///
+/// The parameters are chord lengths, their square roots or uniform, by
+/// `parameterization`. An end with a zero tangent has no curvature there. This
+/// is the curve of [`Spline::interpolate_fit_cubic`], solved as a tridiagonal
+/// system, so thousands of points are no problem.
+pub(crate) fn fit_point_cubics(
+    points: &[Vector3],
+    parameterization: i32,
+    begin_tangent: Vector3,
+    end_tangent: Vector3,
+    closed: bool,
+) -> Vec<[Vector3; 4]> {
+    let mut q: Vec<Vector3> = Vec::with_capacity(points.len() + 1);
+    for &point in points.iter().chain(points.first().filter(|_| closed && points.len() > 2)) {
+        if q.last().is_none_or(|last| (point - *last).length() > 1e-12) {
+            q.push(point);
+        }
+    }
+    if q.len() < 2 {
+        return Vec::new();
+    }
+    let n = q.len() - 1;
+    let mut chord = 0.0;
+    let steps: Vec<f64> = q
+        .windows(2)
+        .map(|pair| {
+            let length = (pair[1] - pair[0]).length();
+            chord += length;
+            match parameterization {
+                1 => length.sqrt(),
+                2 => 1.0,
+                _ => length,
+            }
+        })
+        .collect();
+    let speed = chord / steps.iter().sum::<f64>();
+    let slope = |i: usize| (q[i + 1] - q[i]) / steps[i];
+    // Second derivatives at the points: rows (before, at, after, right side).
+    let mut rows = Vec::with_capacity(n + 1);
+    rows.push(if begin_tangent == Vector3::ZERO {
+        (0.0, 1.0, 0.0, Vector3::ZERO)
+    } else {
+        let wanted = begin_tangent.normalize() * speed;
+        (0.0, 2.0 * steps[0], steps[0], (slope(0) - wanted) * 6.0)
+    });
+    for i in 1..n {
+        let (a, b) = (steps[i - 1], steps[i]);
+        rows.push((a, 2.0 * (a + b), b, (slope(i) - slope(i - 1)) * 6.0));
+    }
+    rows.push(if end_tangent == Vector3::ZERO {
+        (0.0, 1.0, 0.0, Vector3::ZERO)
+    } else {
+        let wanted = end_tangent.normalize() * speed;
+        (steps[n - 1], 2.0 * steps[n - 1], 0.0, (wanted - slope(n - 1)) * 6.0)
+    });
+    for i in 1..=n {
+        let factor = rows[i].0 / rows[i - 1].1;
+        rows[i].1 -= factor * rows[i - 1].2;
+        rows[i].3 = rows[i].3 - rows[i - 1].3 * factor;
+    }
+    let mut bend = vec![Vector3::ZERO; n + 1];
+    bend[n] = rows[n].3 / rows[n].1;
+    for i in (0..n).rev() {
+        bend[i] = (rows[i].3 - bend[i + 1] * rows[i].2) / rows[i].1;
+    }
+    (0..n)
+        .map(|i| {
+            let step = steps[i];
+            let start = slope(i) - (bend[i] * 2.0 + bend[i + 1]) * (step / 6.0);
+            let end = slope(i) + (bend[i] + bend[i + 1] * 2.0) * (step / 6.0);
+            [
+                q[i],
+                q[i] + start * (step / 3.0),
+                q[i + 1] - end * (step / 3.0),
+                q[i + 1],
+            ]
+        })
+        .collect()
+}
+
+/// Points along Bézier pieces that follow each other, `per_piece` steps each.
+pub(crate) fn sample_cubics(pieces: &[[Vector3; 4]], per_piece: usize) -> Vec<Vector3> {
+    let mut points: Vec<Vector3> = pieces.first().map(|piece| piece[0]).into_iter().collect();
+    for [a, b, c, d] in pieces {
+        for step in 1..=per_piece {
+            let t = step as f64 / per_piece as f64;
+            let u = 1.0 - t;
+            points.push(if step == per_piece {
+                *d
+            } else {
+                *a * (u * u * u)
+                    + *b * (3.0 * u * u * t)
+                    + *c * (3.0 * u * t * t)
+                    + *d * (t * t * t)
+            });
+        }
+    }
+    points
 }
 
 impl Default for Spline {

@@ -372,7 +372,7 @@ pub(crate) fn nurbs_points(
 }
 
 /// Points along a spline entity: the NURBS curve when control points are
-/// present, otherwise the fit points.
+/// present, otherwise on the curve through the fit points.
 pub(crate) fn spline_points(spline: &Spline) -> Vec<Vector3> {
     if spline.control_points.len() >= 2 {
         let degree = usize::try_from(spline.degree).unwrap_or(3).max(1);
@@ -388,11 +388,7 @@ pub(crate) fn spline_points(spline: &Spline) -> Vec<Vector3> {
         }
         points
     } else {
-        let mut points = spline.fit_points.clone();
-        if spline.flags.closed && points.len() > 2 {
-            points.push(points[0]);
-        }
-        points
+        crate::entities::spline::sample_cubics(&spline.fit_cubics(), 16)
     }
 }
 

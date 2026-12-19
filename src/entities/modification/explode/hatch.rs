@@ -443,6 +443,23 @@ fn polyline_samples(e: &PolylineEdge) -> Vec<Vector2> {
     out
 }
 
+/// Points on the curve through an edge's fit points.
+fn fit_samples(e: &SplineEdge) -> Vec<Vector2> {
+    let flat = |p: &Vector2| Vector3::new(p.x, p.y, 0.0);
+    let points: Vec<Vector3> = e.fit_points.iter().map(flat).collect();
+    let pieces = crate::entities::spline::fit_point_cubics(
+        &points,
+        0,
+        flat(&e.start_tangent),
+        flat(&e.end_tangent),
+        e.periodic,
+    );
+    crate::entities::spline::sample_cubics(&pieces, 32)
+        .into_iter()
+        .map(|p| Vector2::new(p.x, p.y))
+        .collect()
+}
+
 fn spline_samples(e: &SplineEdge) -> Vec<Vector2> {
     if e.control_points.len() >= 2 {
         let cps: Vec<Vector3> = e
@@ -459,7 +476,7 @@ fn spline_samples(e: &SplineEdge) -> Vec<Vector2> {
         let points = eval_nurbs(degree, &cps, &weights, &e.knots, 32);
         points.into_iter().map(|p| Vector2::new(p.x, p.y)).collect()
     } else {
-        e.fit_points.clone()
+        fit_samples(e)
     }
 }
 
@@ -1006,7 +1023,7 @@ fn edge_integral(edge: &BoundaryEdge) -> Option<(f64, Vector2, Vector2)> {
                     .map(|p| Vector2::new(p.x, p.y))
                     .collect()
             } else {
-                e.fit_points.clone()
+                fit_samples(e)
             };
             let integral = points.windows(2).map(|w| w[0].cross(&w[1])).sum::<f64>();
             (integral, *points.first()?, *points.last()?)
