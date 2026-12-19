@@ -70,16 +70,10 @@ pub(crate) fn ellipse_points(ellipse: &Ellipse) -> Vec<Vector3> {
 }
 
 pub(crate) fn spline_points(spline: &Spline) -> Vec<Vector3> {
-    let samples = crate::entities::explode::spline_points(spline);
-    let mut points: Vec<Vector3> = Vec::with_capacity(samples.len());
-    for pair in samples.windows(2).filter(|pair| pair[0] != pair[1]) {
-        if points
-            .last()
-            .is_none_or(|last| (*last - pair[0]).length_squared() > 1e-18)
-        {
-            points.push(pair[0]);
-        }
-        points.push(pair[1]);
+    let mut points = crate::entities::explode::spline_points(spline);
+    points.dedup();
+    if points.len() < 2 {
+        points.clear();
     }
     if points.len() < 2 && spline.fit_points.len() >= 2 {
         return spline.fit_points.clone();

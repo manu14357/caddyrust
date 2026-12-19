@@ -82,7 +82,7 @@ pub(crate) fn compile(doc: &CadDocument, options: &CompileOptions) -> Scene {
         template_viewports: if sheet { template_viewports(doc, &block) } else { HashSet::new() },
         styles: StyleCache::default(),
         last_path: Arc::from([]),
-        block_splines: HashMap::new(),
+        kept_curves: HashMap::new(),
         draw_order: HashMap::new(),
         linetype_mode: options.linetype_mode,
         patterns: PatternTable::default(),
@@ -319,10 +319,10 @@ struct Compiler<'a> {
     styles: StyleCache<'a>,
     /// See [`Self::shared_path`].
     last_path: Arc<[Handle]>,
-    /// See [`Self::spline_samples`].
-    block_splines: HashMap<Handle, Vec<Vector3>>,
+    /// See [`Self::curve_points`].
+    kept_curves: HashMap<Handle, Vec<Vector3>>,
     /// See [`Self::ordered_handles`].
-    draw_order: HashMap<*const crate::tables::BlockRecord, Arc<[Handle]>>,
+    draw_order: HashMap<*const crate::tables::BlockRecord, DrawList<'a>>,
     /// [`CompileOptions::linetype_mode`](super::CompileOptions::linetype_mode).
     linetype_mode: super::LinetypeMode,
     /// Patterns of the strokes kept whole, moved to [`Scene::patterns`] at the
@@ -335,6 +335,9 @@ struct Compiler<'a> {
     /// viewports measured).
     order: u32,
 }
+
+/// The entities of a block in drawing order.
+type DrawList<'a> = Arc<[(Handle, &'a EntityType)]>;
 
 /// [`Scene::patterns`] being built, each element list stored once.
 #[derive(Default)]
@@ -520,13 +523,10 @@ impl<'a> Compiler<'a> {
         let handles = self.ordered_handles(record);
         let cull = path.is_empty() && key == "*model_space";
         let top_model = path.is_empty() && key == "*model_space";
-        for &handle in handles.iter() {
+        for &(handle, entity) in handles.iter() {
             if cull && self.outside_viewport(handle) {
                 continue;
             }
-            let Some(entity) = self.doc.get_entity(handle) else {
-                continue;
-            };
             if top_model && !self.shows_drawing_view(entity) {
                 continue;
             }
@@ -711,10 +711,7 @@ impl<'a> Compiler<'a> {
         self.measuring = true;
         let saved_block_scale = std::mem::replace(&mut self.block_scale, 1.0);
         self.stack.insert("*model_space".to_string());
-        for &handle in handles.iter() {
-            let Some(entity) = self.doc.get_entity(handle) else {
-                continue;
-            };
+        for &(handle, entity) in handles.iter() {
             // Each entity is measured under its own budget, the compile's:
             // the scratch scene then never holds more than that. An entity too
             // big to measure gives culling up for the sheet (no extents at
@@ -946,30 +943,31 @@ impl<'a> Compiler<'a> {
         Arc::clone(&self.last_path)
     }
 
-    /// The points of `entity`, a spline, in its own space. A spline of a block
-    /// is drawn once for every insert of the block, so its points are kept.
-    fn spline_samples<'s>(
-        &'s mut self,
+    /// The points along the curve `entity` in world space, from its points in
+    /// its own space (`sample`). A curve of a block is drawn once for every
+    /// insert of the block, and a curve of model space once for every viewport
+    /// that shows it, so the points of those are kept.
+    fn curve_points(
+        &mut self,
         entity: &EntityType,
-        spline: &crate::entities::Spline,
         frame: &Frame,
-    ) -> Cow<'s, [Vector3]> {
+        transform: &Transform,
+        sample: impl FnOnce() -> Vec<Vector3>,
+    ) -> Vec<Vector3> {
         let handle = entity.common().handle;
         // Some entities are made while drawing. Only those of the document
         // keep their content under their handle.
-        let kept = frame.in_insert
+        let again = frame.in_insert || self.measuring || self.current_viewport.is_some();
+        let kept = again
             && self
                 .doc
                 .get_entity(handle)
                 .is_some_and(|stored| std::ptr::eq(stored, entity));
         if !kept {
-            return Cow::Owned(spline_points(spline));
+            return world(transform, sample());
         }
-        let points = self
-            .block_splines
-            .entry(handle)
-            .or_insert_with(|| spline_points(spline));
-        Cow::Borrowed(points)
+        let points = self.kept_curves.entry(handle).or_insert_with(sample);
+        points.iter().map(|point| transform.apply(*point)).collect()
     }
 
     fn draw_inner(
@@ -1033,12 +1031,12 @@ impl<'a> Compiler<'a> {
             }
             EntityType::Circle(circle) => {
                 let curve = transform_curve(transform, circle_curve(circle));
-                let points = world(transform, circle_points(circle));
+                let points = self.curve_points(entity, frame, transform, || circle_points(circle));
                 self.emit_analytic(&[curve], &points, entity, frame, source);
             }
             EntityType::Arc(arc) => {
                 let curve = transform_curve(transform, arc_curve(arc));
-                let points = world(transform, arc_points(arc));
+                let points = self.curve_points(entity, frame, transform, || arc_points(arc));
                 self.emit_analytic(&[curve], &points, entity, frame, source);
             }
             EntityType::Ellipse(ellipse) => {
@@ -1046,7 +1044,8 @@ impl<'a> Compiler<'a> {
                     return;
                 };
                 let curve = transform_curve(transform, curve);
-                let points = world(transform, ellipse_points(ellipse));
+                let points =
+                    self.curve_points(entity, frame, transform, || ellipse_points(ellipse));
                 self.emit_analytic(&[curve], &points, entity, frame, source);
             }
             EntityType::Spline(spline) => {
@@ -1054,12 +1053,8 @@ impl<'a> Compiler<'a> {
                     let frame_points = world(transform, spline.control_points.clone());
                     self.emit_dedicated(&frame_points, entity, frame, source.clone());
                 }
-                let mut points: Vec<Vector3> = match self.spline_samples(entity, spline, frame) {
-                    Cow::Owned(points) => world(transform, points),
-                    Cow::Borrowed(points) => {
-                        points.iter().map(|point| transform.apply(*point)).collect()
-                    }
-                };
+                let mut points =
+                    self.curve_points(entity, frame, transform, || spline_points(spline));
                 let mut curves = self.analytic(transform, || spline_curves(spline));
                 if spline.flags.closed || spline.cv_frame_visible {
                     if points.len() >= 2 {
@@ -1975,13 +1970,10 @@ impl<'a> Compiler<'a> {
             let fill_from = self.scene.fills.len();
             let glyph_from = self.scene.glyphs.len();
             let picture_from = self.scene.pictures.len();
-            for handle in handles.iter() {
-                if path.is_empty() && self.child_outside_viewport(insert.common.handle, *handle) {
+            for &(handle, entity) in handles.iter() {
+                if path.is_empty() && self.child_outside_viewport(insert.common.handle, handle) {
                     continue;
                 }
-                let Some(entity) = self.doc.get_entity(*handle) else {
-                    continue;
-                };
                 self.draw(entity, &child, &to_world, &child_path);
             }
             if let Some(polygon) = clip_polygon_world(self.doc, insert, &to_world) {
@@ -2440,10 +2432,8 @@ impl<'a> Compiler<'a> {
         child_path.push(base.common.handle);
         let handles = self.ordered_handles(record);
         self.stack.insert(key.clone());
-        for handle in handles.iter() {
-            if let Some(entity) = self.doc.get_entity(*handle) {
-                self.draw(entity, &child, transform, &child_path);
-            }
+        for &(_, entity) in handles.iter() {
+            self.draw(entity, &child, transform, &child_path);
         }
         self.stack.remove(&key);
         true
@@ -2541,12 +2531,17 @@ impl<'a> Compiler<'a> {
     }
 
     /// The entities of a block in drawing order. A block inserted many times
-    /// is sorted once.
-    fn ordered_handles(&mut self, record: &'a crate::tables::BlockRecord) -> Arc<[Handle]> {
+    /// is sorted, and its entities looked up, once.
+    fn ordered_handles(&mut self, record: &'a crate::tables::BlockRecord) -> DrawList<'a> {
         if let Some(handles) = self.draw_order.get(&(record as *const _)) {
             return Arc::clone(handles);
         }
-        let handles: Arc<[Handle]> = self.sorted_handles(record).into();
+        let doc = self.doc;
+        let handles: DrawList<'a> = self
+            .sorted_handles(record)
+            .into_iter()
+            .filter_map(|handle| Some((handle, doc.get_entity(handle)?)))
+            .collect();
         self.draw_order.insert(record, Arc::clone(&handles));
         handles
     }
