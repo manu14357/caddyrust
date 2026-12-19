@@ -1,5 +1,6 @@
 //! Walk a drawing into a [`Scene`](super::Scene).
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
@@ -80,6 +81,8 @@ pub(crate) fn compile(doc: &CadDocument, options: &CompileOptions) -> Scene {
         current_viewport: None,
         template_viewports: if sheet { template_viewports(doc, &block) } else { HashSet::new() },
         styles: StyleCache::default(),
+        last_path: Arc::from([]),
+        block_splines: HashMap::new(),
         draw_order: HashMap::new(),
         linetype_mode: options.linetype_mode,
         patterns: PatternTable::default(),
@@ -313,7 +316,11 @@ struct Compiler<'a> {
     /// AutoCAD only through the active viewport their border names.
     template_viewports: HashSet<Handle>,
     /// Resolved styles shared by the primitives that use them.
-    styles: StyleCache,
+    styles: StyleCache<'a>,
+    /// See [`Self::shared_path`].
+    last_path: Arc<[Handle]>,
+    /// See [`Self::spline_samples`].
+    block_splines: HashMap<Handle, Vec<Vector3>>,
     /// See [`Self::ordered_handles`].
     draw_order: HashMap<*const crate::tables::BlockRecord, Arc<[Handle]>>,
     /// [`CompileOptions::linetype_mode`](super::CompileOptions::linetype_mode).
@@ -930,6 +937,41 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    /// `path` as the sources of entities hold it: one copy for all entities
+    /// that are drawn one after the other under the same insert.
+    fn shared_path(&mut self, path: &[crate::types::Handle]) -> Arc<[Handle]> {
+        if *self.last_path != *path {
+            self.last_path = path.into();
+        }
+        Arc::clone(&self.last_path)
+    }
+
+    /// The points of `entity`, a spline, in its own space. A spline of a block
+    /// is drawn once for every insert of the block, so its points are kept.
+    fn spline_samples<'s>(
+        &'s mut self,
+        entity: &EntityType,
+        spline: &crate::entities::Spline,
+        frame: &Frame,
+    ) -> Cow<'s, [Vector3]> {
+        let handle = entity.common().handle;
+        // Some entities are made while drawing. Only those of the document
+        // keep their content under their handle.
+        let kept = frame.in_insert
+            && self
+                .doc
+                .get_entity(handle)
+                .is_some_and(|stored| std::ptr::eq(stored, entity));
+        if !kept {
+            return Cow::Owned(spline_points(spline));
+        }
+        let points = self
+            .block_splines
+            .entry(handle)
+            .or_insert_with(|| spline_points(spline));
+        Cow::Borrowed(points)
+    }
+
     fn draw_inner(
         &mut self,
         entity: &EntityType,
@@ -944,7 +986,7 @@ impl<'a> Compiler<'a> {
         }
         let source = EntityRef {
             handle: entity.common().handle,
-            insert_path: path.into(),
+            insert_path: self.shared_path(path),
         };
         if self.budget_spent(entity, &source) {
             return;
@@ -974,7 +1016,7 @@ impl<'a> Compiler<'a> {
                     // Both ends coincide: AutoCAD shows a dot, like a POINT.
                     self.emit_dot(&points[..1], entity, frame, source);
                 } else {
-                    self.emit_dedicated(&points, entity, frame, source);
+                    self.emit_dedicated(points, entity, frame, source);
                 }
             }
             EntityType::LwPolyline(poly) => {
@@ -1012,7 +1054,12 @@ impl<'a> Compiler<'a> {
                     let frame_points = world(transform, spline.control_points.clone());
                     self.emit_dedicated(&frame_points, entity, frame, source.clone());
                 }
-                let mut points = world(transform, spline_points(spline));
+                let mut points: Vec<Vector3> = match self.spline_samples(entity, spline, frame) {
+                    Cow::Owned(points) => world(transform, points),
+                    Cow::Borrowed(points) => {
+                        points.iter().map(|point| transform.apply(*point)).collect()
+                    }
+                };
                 let mut curves = self.analytic(transform, || spline_curves(spline));
                 if spline.flags.closed || spline.cv_frame_visible {
                     if points.len() >= 2 {
@@ -1021,7 +1068,7 @@ impl<'a> Compiler<'a> {
                     close_curve_gap(&mut curves);
                 }
                 if curves.is_empty() {
-                    self.emit_dedicated(&points, entity, frame, source);
+                    self.emit_dedicated(points, entity, frame, source);
                 } else {
                     self.emit_analytic(&curves, &points, entity, frame, source);
                 }
@@ -1030,7 +1077,7 @@ impl<'a> Compiler<'a> {
                 let curves = self.analytic(transform, || spline_curves(&helix.spline));
                 let points = world(transform, spline_points(&helix.spline));
                 if curves.is_empty() {
-                    self.emit_dedicated(&points, entity, frame, source.clone());
+                    self.emit_dedicated(points, entity, frame, source.clone());
                 } else {
                     self.emit_analytic(&curves, &points, entity, frame, source.clone());
                 }
@@ -1053,7 +1100,7 @@ impl<'a> Compiler<'a> {
                     if points.len() >= 2 && (points[1] - points[0]).length_squared() <= 1e-18 {
                         self.emit_dot(&points, entity, frame, source.clone());
                     } else {
-                        self.emit_dedicated(&points, entity, frame, source.clone());
+                        self.emit_dedicated(points, entity, frame, source.clone());
                     }
                 }
                 if mode & 32 != 0 {
@@ -1095,7 +1142,7 @@ impl<'a> Compiler<'a> {
                 if poly.flags.is_closed() && points.len() >= 2 {
                     points.push(points[0]);
                 }
-                self.emit_dedicated(&world(transform, points), entity, frame, source);
+                self.emit_dedicated(world(transform, points), entity, frame, source);
             }
             EntityType::Polyline3D(poly) => {
                 let mut points: Vec<Vector3> =
@@ -1103,7 +1150,7 @@ impl<'a> Compiler<'a> {
                 if poly.flags.closed && points.len() >= 2 {
                     points.push(points[0]);
                 }
-                self.emit_dedicated(&world(transform, points), entity, frame, source);
+                self.emit_dedicated(world(transform, points), entity, frame, source);
             }
             EntityType::Solid(solid) => {
                 let basis = Matrix3::arbitrary_axis(solid.normal);
@@ -1145,7 +1192,7 @@ impl<'a> Compiler<'a> {
                             continue;
                         }
                         let points = world(transform, vec![start, end]);
-                        self.emit_dedicated(&points, entity, frame, source.clone());
+                        self.emit_dedicated(points, entity, frame, source.clone());
                     }
                 }
                 if self.visual.faces != super::visual_style::FaceShading::None
@@ -1176,13 +1223,7 @@ impl<'a> Compiler<'a> {
             }
             EntityType::Hatch(hatch) => {
                 if hatch.is_solid || hatch.gradient_color.is_enabled() {
-                    let style = self.styles.share(resolve_style(
-                        self.doc,
-                        entity.common(),
-                        frame,
-                        &self.visual,
-                        self.sheet,
-                    ));
+                    let style = self.styles.resolve(self.doc, entity.common(), frame, &self.visual, self.sheet);
                     let color_of =
                         |color: crate::types::Color| match color {
                             crate::types::Color::Rgb { r, g, b } => [r, g, b],
@@ -1239,7 +1280,7 @@ impl<'a> Compiler<'a> {
                     match line {
                         EntityType::Line(segment) => {
                             let points = world(transform, vec![segment.start, segment.end]);
-                            self.emit_dedicated(&points, entity, frame, source.clone());
+                            self.emit_dedicated(points, entity, frame, source.clone());
                         }
                         // The zero-length dashes of a dotted pattern.
                         EntityType::Point(dot) => {
@@ -1644,7 +1685,7 @@ impl<'a> Compiler<'a> {
             let points = world(transform, points);
             // The border is drawn after the content, so it ranks after it.
             let from = self.order_mark();
-            self.emit_dedicated(&points, entity, frame, source);
+            self.emit_dedicated(points, entity, frame, source);
             if !self.measuring {
                 self.order += 1;
                 self.stamp_order(self.order, from);
@@ -1702,7 +1743,7 @@ impl<'a> Compiler<'a> {
                 Vector3::new(border.min[0], border.min[1], 0.0),
             ],
         );
-        self.emit_dedicated(&points, entity, frame, source);
+        self.emit_dedicated(points, entity, frame, source);
     }
 
     fn draw_section_symbol(
@@ -1747,7 +1788,7 @@ impl<'a> Compiler<'a> {
                     .collect();
                 self.emit_analytic(&curves, &points, entity, frame, source.clone());
             } else {
-                self.emit_dedicated(&points, entity, frame, source.clone());
+                self.emit_dedicated(points, entity, frame, source.clone());
             }
             drew = true;
         } else if show_ends {
@@ -1762,7 +1803,7 @@ impl<'a> Compiler<'a> {
             ] {
                 if stub.len() >= 2 {
                     let points = world(transform, stub);
-                    self.emit_dedicated(&points, entity, frame, source.clone());
+                    self.emit_dedicated(points, entity, frame, source.clone());
                     drew = true;
                 }
             }
@@ -1863,7 +1904,7 @@ impl<'a> Compiler<'a> {
             return;
         }
         for chain in chains {
-            self.emit_dedicated(&world(transform, chain), entity, frame, source.clone());
+            self.emit_dedicated(world(transform, chain), entity, frame, source.clone());
         }
     }
 
@@ -1995,13 +2036,7 @@ impl<'a> Compiler<'a> {
         let label = &effective_label;
         if self.doc.header.quick_text_mode {
             let points = world(anchor_transform, super::text_draw::quick_box(label));
-            let style = self.styles.share(resolve_style(
-                self.doc,
-                entity.common(),
-                frame,
-                &self.visual,
-                self.sheet,
-            ));
+            let style = self.styles.resolve(self.doc, entity.common(), frame, &self.visual, self.sheet);
             self.emit_plain(&points, &[], style, source);
             return;
         }
@@ -2028,7 +2063,7 @@ impl<'a> Compiler<'a> {
                     &font,
                     label,
                     anchor_transform,
-                    |points| push_solid(strokes, points, &style, &source),
+                    |points| push_solid(strokes, points, &style, &source, DrawPath::Dedicated),
                 );
             }
             // A run without text shows nothing; a shape number has no
@@ -2536,36 +2571,42 @@ impl<'a> Compiler<'a> {
         ordered.into_iter().map(|(_, _, handle)| handle).collect()
     }
 
-    fn emit_dedicated(
+    /// `points` are kept by the stroke when they are handed over.
+    fn emit_dedicated<'p>(
         &mut self,
-        points: &[Vector3],
+        points: impl Into<Cow<'p, [Vector3]>>,
         entity: &EntityType,
         frame: &Frame,
         source: EntityRef,
     ) {
-        self.emit_path(points, entity, frame, source, DrawPath::Dedicated);
+        self.emit_path(points.into(), entity, frame, source, DrawPath::Dedicated);
     }
 
     fn emit_path(
         &mut self,
-        points: &[Vector3],
+        points: Cow<'_, [Vector3]>,
         entity: &EntityType,
         frame: &Frame,
         source: EntityRef,
         path: DrawPath,
     ) {
-        let style = self.styles.share(resolve_style(
-            self.doc,
-            entity.common(),
-            frame,
-            &self.visual,
-            self.sheet,
-        ));
+        let style =
+            self.styles.resolve(self.doc, entity.common(), frame, &self.visual, self.sheet);
+        let linetype = self.styles.linetype(self.doc, entity.common(), frame, &self.visual);
+        let Some(linetype) = linetype else {
+            return push_solid(
+                &mut self.scene.strokes,
+                points.into_owned(),
+                &style,
+                &source,
+                path,
+            );
+        };
+        let points = points.as_ref();
         let marks = pattern_elements(
             self.doc,
+            linetype,
             entity.common(),
-            frame,
-            &self.visual,
             self.pattern_scale,
             self.block_scale,
         );
@@ -2718,13 +2759,7 @@ impl<'a> Compiler<'a> {
         frame: &Frame,
         source: EntityRef,
     ) {
-        let style = self.styles.share(resolve_style(
-            self.doc,
-            entity.common(),
-            frame,
-            &self.visual,
-            self.sheet,
-        ));
+        let style = self.styles.resolve(self.doc, entity.common(), frame, &self.visual, self.sheet);
         self.scene.strokes.push(Stroke {
             points: points.to_vec(),
             closed: false,
@@ -2764,21 +2799,17 @@ impl<'a> Compiler<'a> {
             }
             return self.emit_dedicated(&curve_polyline(curves, samples), entity, frame, source);
         }
-        let style = self.styles.share(resolve_style(
-            self.doc,
-            entity.common(),
-            frame,
-            &self.visual,
-            self.sheet,
-        ));
-        let marks = pattern_elements(
-            self.doc,
-            entity.common(),
-            frame,
-            &self.visual,
-            self.pattern_scale,
-            self.block_scale,
-        );
+        let style = self.styles.resolve(self.doc, entity.common(), frame, &self.visual, self.sheet);
+        let linetype = self.styles.linetype(self.doc, entity.common(), frame, &self.visual);
+        let marks = linetype.map_or_else(Vec::new, |linetype| {
+            pattern_elements(
+                self.doc,
+                linetype,
+                entity.common(),
+                self.pattern_scale,
+                self.block_scale,
+            )
+        });
         let marks = self.drawable_marks(marks);
         let marks = self.measured_marks(
             marks,
@@ -2822,7 +2853,7 @@ impl<'a> Compiler<'a> {
                 .collect();
             self.emit_analytic(&curves, &points, entity, frame, source);
         } else {
-            self.emit_dedicated(&points, entity, frame, source);
+            self.emit_dedicated(points, entity, frame, source);
         }
     }
 
@@ -2842,7 +2873,7 @@ impl<'a> Compiler<'a> {
                 .collect();
             self.emit_analytic(&curves, &points, entity, frame, source);
         } else {
-            self.emit_dedicated(&points, entity, frame, source);
+            self.emit_dedicated(points, entity, frame, source);
         }
     }
 
@@ -2974,7 +3005,7 @@ impl<'a> Compiler<'a> {
             for edge in &tess.edges {
                 if edge.len() >= 2 {
                     self.emit_dedicated(
-                        &world(transform, edge.clone()),
+                        world(transform, edge.clone()),
                         entity,
                         frame,
                         source.clone(),
@@ -3008,7 +3039,7 @@ impl<'a> Compiler<'a> {
             for line in &tess.isolines {
                 if line.len() >= 2 {
                     self.emit_dedicated(
-                        &world(transform, line.clone()),
+                        world(transform, line.clone()),
                         entity,
                         frame,
                         source.clone(),
@@ -3180,7 +3211,7 @@ impl<'a> Compiler<'a> {
         for edge in tess.edges.iter().chain(extra_edges.iter()) {
             if edge.len() >= 2 {
                 self.emit_dedicated(
-                    &world(transform, edge.clone()),
+                    world(transform, edge.clone()),
                     entity,
                     frame,
                     source.clone(),
@@ -3214,11 +3245,11 @@ impl<'a> Compiler<'a> {
             ],
         ];
         for arm in arms {
-            self.emit_dedicated(&world(transform, arm), entity, frame, source.clone());
+            self.emit_dedicated(world(transform, arm), entity, frame, source.clone());
         }
         if (light.target - position).length_squared() > 1e-8 {
             self.emit_dedicated(
-                &world(transform, vec![position, light.target]),
+                world(transform, vec![position, light.target]),
                 entity,
                 frame,
                 source,
@@ -3269,13 +3300,13 @@ impl<'a> Compiler<'a> {
         ];
         for index in 0..4 {
             self.emit_dedicated(
-                &world(transform, vec![eye, corners[index]]),
+                world(transform, vec![eye, corners[index]]),
                 entity,
                 frame,
                 source.clone(),
             );
             self.emit_dedicated(
-                &world(transform, vec![corners[index], corners[(index + 1) % 4]]),
+                world(transform, vec![corners[index], corners[(index + 1) % 4]]),
                 entity,
                 frame,
                 source.clone(),
@@ -3348,7 +3379,7 @@ impl<'a> Compiler<'a> {
         };
         let end = origin + direction * reach;
         self.emit_path(
-            &world(transform, vec![start, end]),
+            world(transform, vec![start, end]).into(),
             entity,
             frame,
             source,
@@ -3385,7 +3416,7 @@ impl<'a> Compiler<'a> {
                 .map(|point| Vector3::new(point.x, point.y, min.z))
                 .collect();
             points.push(points[0]);
-            self.emit_dedicated(&world(transform, points), entity, frame, source.clone());
+            self.emit_dedicated(world(transform, points), entity, frame, source.clone());
         }
     }
 
@@ -3436,7 +3467,7 @@ impl<'a> Compiler<'a> {
             .map(|corner| placement.transform_point(corner * scale));
         for edge in box_edges(&corners) {
             self.emit_dedicated(
-                &world(transform, edge.to_vec()),
+                world(transform, edge.to_vec()),
                 entity,
                 frame,
                 source.clone(),
@@ -3496,7 +3527,7 @@ impl<'a> Compiler<'a> {
                             wall.start + b,
                             wall.start + a,
                         ];
-                        self.emit_dedicated(&world(transform, ring), entity, frame, source.clone());
+                        self.emit_dedicated(world(transform, ring), entity, frame, source.clone());
                         drew = true;
                     }
                 }
@@ -3505,7 +3536,7 @@ impl<'a> Compiler<'a> {
                 if let Some(opening) = crate::classes::arch::opening_geometry(data) {
                     for points in opening_symbol(&opening, data.kind) {
                         self.emit_dedicated(
-                            &world(transform, points),
+                            world(transform, points),
                             entity,
                             frame,
                             source.clone(),
@@ -3518,7 +3549,7 @@ impl<'a> Compiler<'a> {
                 if let Some(stair) = crate::classes::arch::stair_geometry(data) {
                     for points in stair_symbol(&stair) {
                         self.emit_dedicated(
-                            &world(transform, points),
+                            world(transform, points),
                             entity,
                             frame,
                             source.clone(),
@@ -3531,7 +3562,7 @@ impl<'a> Compiler<'a> {
                 if let Some(railing) = crate::classes::arch::railing_geometry(data) {
                     for points in railing_symbol(&railing) {
                         self.emit_dedicated(
-                            &world(transform, points),
+                            world(transform, points),
                             entity,
                             frame,
                             source.clone(),
@@ -3544,7 +3575,7 @@ impl<'a> Compiler<'a> {
                 if let Some(wall) = crate::classes::arch::curtain_wall_geometry(data) {
                     for points in curtain_wall_symbol(&wall) {
                         self.emit_dedicated(
-                            &world(transform, points),
+                            world(transform, points),
                             entity,
                             frame,
                             source.clone(),
@@ -3557,7 +3588,7 @@ impl<'a> Compiler<'a> {
                 if let Some(grid) = crate::classes::arch::grid_geometry(data) {
                     for points in grid_symbol(&grid) {
                         self.emit_dedicated(
-                            &world(transform, points),
+                            world(transform, points),
                             entity,
                             frame,
                             source.clone(),
@@ -3575,7 +3606,7 @@ impl<'a> Compiler<'a> {
             for profile in &data.profiles {
                 if profile.len() >= 2 {
                     self.emit_dedicated(
-                        &world(transform, profile.clone()),
+                        world(transform, profile.clone()),
                         entity,
                         frame,
                         source.clone(),
@@ -3802,7 +3833,7 @@ impl<'a> Compiler<'a> {
                 } => {
                     if let Some(points) = crate::classes::arch::polyline_from_type6(data) {
                         self.emit_dedicated(
-                            &world(transform, points),
+                            world(transform, points),
                             entity,
                             frame,
                             source.clone(),
@@ -3852,7 +3883,7 @@ impl<'a> Compiler<'a> {
                 .map(|point| place_underlay_local(underlay, point.x, point.y))
                 .collect();
             points.push(points[0]);
-            self.emit_dedicated(&world(transform, points), entity, frame, source.clone());
+            self.emit_dedicated(world(transform, points), entity, frame, source.clone());
         }
         let path = self.underlay_path(underlay);
         let Some(bytes) = self.read_resource(&path) else {
@@ -3885,7 +3916,7 @@ impl<'a> Compiler<'a> {
                             .map(|(x, y)| place_underlay_local(underlay, x, y))
                             .collect(),
                     );
-                    self.emit_dedicated(&points, entity, frame, source.clone());
+                    self.emit_dedicated(points, entity, frame, source.clone());
                 }
                 if underlay
                     .flags
@@ -3937,7 +3968,7 @@ impl<'a> Compiler<'a> {
         let corners = box_corners(min, max);
         for edge in box_edges(&corners) {
             self.emit_dedicated(
-                &world(transform, edge.to_vec()),
+                world(transform, edge.to_vec()),
                 entity,
                 frame,
                 source.clone(),
@@ -4112,7 +4143,7 @@ impl<'a> Compiler<'a> {
                 };
                 for stroke in vectors.strokes {
                     let points = world(transform, stroke.into_iter().map(map).collect());
-                    self.emit_dedicated(&points, entity, frame, source.clone());
+                    self.emit_dedicated(points, entity, frame, source.clone());
                 }
                 for fill in vectors.fills {
                     let ring: Vec<Vector3> = fill.into_iter().map(map).collect();
@@ -4127,7 +4158,7 @@ impl<'a> Compiler<'a> {
                     map((vectors.media_min.0, vectors.media_min.1)),
                 ];
                 self.emit_dedicated(
-                    &world(transform, page_frame.to_vec()),
+                    world(transform, page_frame.to_vec()),
                     entity,
                     frame,
                     source.clone(),
@@ -4329,7 +4360,7 @@ impl<'a> Compiler<'a> {
         );
         if data.landing_gap.abs() > 1e-9 {
             self.emit_dedicated(
-                &world(
+                world(
                     transform,
                     vec![
                         data.position,
@@ -4378,7 +4409,7 @@ impl<'a> Compiler<'a> {
         let map = |point: (f64, f64)| meta_point(picture.bounds, corners, point);
         for stroke in picture.strokes {
             self.emit_dedicated(
-                &world(transform, stroke.into_iter().map(map).collect()),
+                world(transform, stroke.into_iter().map(map).collect()),
                 entity,
                 frame,
                 source.clone(),
@@ -4406,7 +4437,7 @@ impl<'a> Compiler<'a> {
     ) {
         let mut points = corners.to_vec();
         points.push(corners[0]);
-        self.emit_dedicated(&world(transform, points), entity, frame, source);
+        self.emit_dedicated(world(transform, points), entity, frame, source);
     }
 
     fn skip_picture(&mut self, kind: &str, source: EntityRef) {
@@ -4630,7 +4661,7 @@ impl<'a> Compiler<'a> {
                 close_curve_gap(&mut curves);
                 self.emit_analytic(&curves, &points, entity, frame, source.clone());
             } else if points.len() >= 2 {
-                self.emit_dedicated(&points, entity, frame, source.clone());
+                self.emit_dedicated(points, entity, frame, source.clone());
             }
         }
     }
@@ -4641,13 +4672,7 @@ impl<'a> Compiler<'a> {
         let local_corners = box_corners(bounds.min, bounds.max);
         let corners =
             std::array::from_fn(|index| self.active_transform.apply(local_corners[index]));
-        let style = self.styles.share(resolve_style(
-            self.doc,
-            entity.common(),
-            frame,
-            &self.visual,
-            self.sheet,
-        ));
+        let style = self.styles.resolve(self.doc, entity.common(), frame, &self.visual, self.sheet);
         for edge in box_edges(&corners) {
             self.scene.strokes.push(Stroke {
                 points: edge.to_vec(),
@@ -4784,13 +4809,16 @@ fn push_solid(
     points: Vec<Vector3>,
     style: &std::sync::Arc<super::scene::Style>,
     source: &EntityRef,
+    path: DrawPath,
 ) {
     let mut length = 0.0;
-    let drawn = points.windows(2).any(|pair| {
+    for pair in points.windows(2) {
         length += (pair[1] - pair[0]).length();
-        length > 1e-12
-    });
-    if !drawn {
+        if length > 1e-12 {
+            break;
+        }
+    }
+    if length <= 1e-12 {
         return;
     }
     strokes.push(Stroke {
@@ -4799,7 +4827,7 @@ fn push_solid(
         dot: false,
         style: style.clone(),
         source: source.clone(),
-        path: DrawPath::Dedicated,
+        path,
         curves: Vec::new(),
         pattern: None,
         order: 0,
@@ -5325,7 +5353,7 @@ fn place_underlay_local(underlay: &crate::entities::Underlay, x: f64, y: f64) ->
 
 fn apply_underlay_appearance(
     scene: &mut Scene,
-    styles: &mut StyleCache,
+    styles: &mut StyleCache<'_>,
     stroke_from: usize,
     fill_from: usize,
     underlay: &crate::entities::Underlay,
@@ -7037,7 +7065,7 @@ pub fn glyph_run_strokes(run: &super::scene::GlyphRun) -> Vec<Stroke> {
         &super::stroke_font::font(),
         &label,
         &onto_axes,
-        |points| push_solid(&mut strokes, points, &style, &run.source),
+        |points| push_solid(&mut strokes, points, &style, &run.source, DrawPath::Dedicated),
     );
     strokes
 }

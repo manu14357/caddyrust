@@ -120,8 +120,34 @@ pub(crate) fn resolve_style(
 
 /// Distinct resolved styles, each allocated once and shared by every
 /// primitive that looks the same (see [`Style`]).
+///
+/// Neighbours in a drawing mostly look alike, so the last answers are kept in
+/// front of the map and of the layer and linetype tables.
 #[derive(Default)]
-pub(crate) struct StyleCache(HashMap<StyleKey, Arc<Style>>);
+pub(crate) struct StyleCache<'a> {
+    shared: HashMap<StyleKey, Arc<Style>>,
+    last_look: Option<(Look, Arc<Style>)>,
+    last_linetype: Option<LinetypeLook<'a>>,
+}
+
+/// Everything [`resolve_style`] reads that differs between the entities of one
+/// drawing.
+struct Look {
+    layer: String,
+    color: Color,
+    weight: LineWeight,
+    transparency: Transparency,
+    lineweights: bool,
+    sheet: bool,
+}
+
+/// The names [`patterned_linetype`] reads, and its answer.
+struct LinetypeLook<'a> {
+    own: String,
+    inherited: String,
+    layer: String,
+    linetype: Option<&'a LineType>,
+}
 
 /// [`Style`] with its floats compared bit for bit, so it can key a map.
 #[derive(PartialEq, Eq, Hash)]
@@ -135,7 +161,77 @@ struct StyleKey {
     sheet: bool,
 }
 
-impl StyleCache {
+impl<'a> StyleCache<'a> {
+    /// The shared style of an entity, as [`resolve_style`] gives it.
+    pub(crate) fn resolve(
+        &mut self,
+        doc: &CadDocument,
+        common: &EntityCommon,
+        frame: &Frame,
+        visual: &ResolvedVisualStyle,
+        sheet: bool,
+    ) -> Arc<Style> {
+        let layer = effective_layer_ref(&common.layer, frame);
+        let color = inherit_color(common.color, frame);
+        let weight = inherit_weight(common.line_weight, frame);
+        let transparency = inherit_transparency(common.transparency, frame);
+        if let Some((look, style)) = &self.last_look {
+            if look.layer == layer
+                && look.color == color
+                && look.weight == weight
+                && look.transparency == transparency
+                && look.lineweights == visual.lineweights
+                && look.sheet == sheet
+            {
+                return Arc::clone(style);
+            }
+        }
+        let look = Look {
+            layer: layer.to_string(),
+            color,
+            weight,
+            transparency,
+            lineweights: visual.lineweights,
+            sheet,
+        };
+        let style = self.share(resolve_style(doc, common, frame, visual, sheet));
+        self.last_look = Some((look, Arc::clone(&style)));
+        style
+    }
+
+    /// The linetype whose pattern the curves of an entity show, or none when
+    /// they are drawn continuous.
+    pub(crate) fn linetype(
+        &mut self,
+        doc: &'a CadDocument,
+        common: &EntityCommon,
+        frame: &Frame,
+        visual: &ResolvedVisualStyle,
+    ) -> Option<&'a LineType> {
+        if !visual.linetypes {
+            return None;
+        }
+        let layer = effective_layer_ref(&common.layer, frame);
+        let inherited = if frame.in_insert {
+            frame.linetype.as_str()
+        } else {
+            "ByLayer"
+        };
+        if let Some(look) = &self.last_linetype {
+            if look.own == common.linetype && look.layer == layer && look.inherited == inherited {
+                return look.linetype;
+            }
+        }
+        let linetype = patterned_linetype(doc, common, frame);
+        self.last_linetype = Some(LinetypeLook {
+            own: common.linetype.clone(),
+            inherited: inherited.to_string(),
+            layer: layer.to_string(),
+            linetype,
+        });
+        linetype
+    }
+
     /// The shared copy of `style`.
     pub(crate) fn share(&mut self, style: Style) -> Arc<Style> {
         let key = StyleKey {
@@ -147,7 +243,7 @@ impl StyleCache {
             cosmetic: style.cosmetic,
             sheet: style.sheet,
         };
-        if let Some(shared) = self.0.get(&key) {
+        if let Some(shared) = self.shared.get(&key) {
             return Arc::clone(shared);
         }
         let shared = Arc::new(Style {
@@ -159,7 +255,7 @@ impl StyleCache {
             cosmetic: key.cosmetic,
             sheet: key.sheet,
         });
-        self.0.insert(key, Arc::clone(&shared));
+        self.shared.insert(key, Arc::clone(&shared));
         shared
     }
 
@@ -190,17 +286,13 @@ pub(crate) struct PatternMark {
     pub offset_perp: f64,
 }
 
-pub(crate) fn pattern_elements(
-    doc: &CadDocument,
+/// The linetype with a pattern that `common` is drawn with, or none when its
+/// curves are continuous.
+fn patterned_linetype<'a>(
+    doc: &'a CadDocument,
     common: &EntityCommon,
     frame: &Frame,
-    visual: &ResolvedVisualStyle,
-    pattern_scale: f64,
-    block_scale: f64,
-) -> Vec<PatternMark> {
-    if !visual.linetypes {
-        return Vec::new();
-    }
+) -> Option<&'a LineType> {
     let name = if common.linetype.is_empty() || common.linetype.eq_ignore_ascii_case("bylayer") {
         "ByLayer"
     } else if common.linetype.eq_ignore_ascii_case("byblock") {
@@ -221,12 +313,18 @@ pub(crate) fn pattern_elements(
     } else {
         name
     };
-    let Some(linetype) = lookup_linetype(doc, linetype) else {
-        return Vec::new();
-    };
-    if linetype.is_continuous() || is_inherited_name(&linetype.name) {
-        return Vec::new();
-    }
+    lookup_linetype(doc, linetype)
+        .filter(|linetype| !linetype.is_continuous() && !is_inherited_name(&linetype.name))
+}
+
+/// The marks of `linetype` (see [`StyleCache::linetype`]) for an entity.
+pub(crate) fn pattern_elements(
+    doc: &CadDocument,
+    linetype: &LineType,
+    common: &EntityCommon,
+    pattern_scale: f64,
+    block_scale: f64,
+) -> Vec<PatternMark> {
     let scale = doc.header.linetype_scale * common.linetype_scale * pattern_scale.abs();
     // Lengths along and across the curve, which is already in world units:
     // a block's linetype is generated in block space.
