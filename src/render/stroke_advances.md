@@ -1,6 +1,6 @@
 ## Stroke font advances
 
-[`caddyrust_shx`] is Acadrust Stroke, the single-stroke font the renderer uses when a text style's SHX or TrueType file is missing. Cap height is 72 font units. Descenders reach 20 units below the baseline. Rounds overshoot the cap and the baseline by about 2. The advance is the width of the character, in those same units, and it includes the side bearings. The ink of the letter can be narrower than the advance.
+[`caddyrust_shx`] is the single-stroke font the renderer uses when a text style's SHX or TrueType file is missing. Cap height is 72 font units. Descenders reach 20 units below the baseline. Rounds overshoot the cap and the baseline by about 2. The advance is the width of the character, in those same units, and it includes the side bearings. The ink of the letter can be narrower than the advance.
 
 A text entity of height `h` and width factor `w` draws one font unit as `h / 72`. The cursor then moves `advance * h / 72 * w` drawing units. Digits all advance 52, so a column of dimensions lines up. An accented letter keeps the advance of its base letter.
 
@@ -234,5 +234,39 @@ An SVG drawing uses the same identity. Each character is one group. The group id
 | `′` | U+2032 | U2032 | 22 |
 | `″` | U+2033 | U2033 | 32 |
 | `€` | U+20AC | U20AC | 58 |
+| `℄` | U+2104 | U2104 | 70 |
+| `←` | U+2190 | U2190 | 72 |
+| `↑` | U+2191 | U2191 | 48 |
+| `→` | U+2192 | U2192 | 72 |
+| `↓` | U+2193 | U2193 | 48 |
+| `↗` | U+2197 | U2197 | 64 |
+| `↧` | U+21A7 | U21A7 | 64 |
 | `∅` | U+2205 | U2205 | 52 |
+| `√` | U+221A | U221A | 64 |
+| `∠` | U+2220 | U2220 | 76 |
+| `∥` | U+2225 | U2225 | 60 |
+| `≈` | U+2248 | U2248 | 56 |
+| `≠` | U+2260 | U2260 | 56 |
+| `≤` | U+2264 | U2264 | 56 |
+| `≥` | U+2265 | U2265 | 56 |
 | `⌀` | U+2300 | U2300 | 52 |
+| `⌒` | U+2312 | U2312 | 80 |
+| `⌓` | U+2313 | U2313 | 80 |
+| `⌖` | U+2316 | U2316 | 84 |
+| `⌭` | U+232D | U232D | 96 |
+| `⌯` | U+232F | U232F | 84 |
+| `⌰` | U+2330 | U2330 | 92 |
+| `⌲` | U+2332 | U2332 | 92 |
+| `⌳` | U+2333 | U2333 | 92 |
+| `⌴` | U+2334 | U2334 | 76 |
+| `⌵` | U+2335 | U2335 | 76 |
+| `⏤` | U+23E4 | U23E4 | 84 |
+| `⏥` | U+23E5 | U23E5 | 88 |
+| `Ⓛ` | U+24C1 | U24C1 | 84 |
+| `Ⓜ` | U+24C2 | U24C2 | 84 |
+| `Ⓟ` | U+24C5 | U24C5 | 84 |
+| `Ⓢ` | U+24C8 | U24C8 | 84 |
+| `□` | U+25A1 | U25A1 | 72 |
+| `○` | U+25CB | U25CB | 76 |
+| `◎` | U+25CE | U25CE | 76 |
+| `⟂` | U+27C2 | U27C2 | 72 |
