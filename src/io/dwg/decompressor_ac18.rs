@@ -30,12 +30,11 @@ use super::size_limits::MAX_DATA_PAGE_SIZE;
 pub fn decompress_ac18(source: &[u8], decompressed_size: usize) -> Vec<u8> {
     // `decompressed_size` comes from the file. Reserve at most one data page up front;
     // the output still grows up to `decompressed_size` as data arrives.
-    let mut output = Vec::with_capacity(decompressed_size.min(MAX_DATA_PAGE_SIZE));
-    let mut si = 0; // source index
-
     if source.is_empty() || decompressed_size == 0 {
-        return output;
+        return Vec::new();
     }
+    let mut output = Output::new(decompressed_size);
+    let mut si = 0; // source index
 
     // ── Initial literal run ──
     // The compressor always starts with a literal prefix (>= 4 bytes).
@@ -54,11 +53,11 @@ pub fn decompress_ac18(source: &[u8], decompressed_size: usize) -> Vec<u8> {
         0
     };
 
-    copy_literals(source, &mut si, &mut output, lit_count, decompressed_size);
+    output.literals(source, &mut si, lit_count);
 
     // ── Main decompression loop ──
     loop {
-        if si >= source.len() || output.len() >= decompressed_size {
+        if si >= source.len() || output.len >= decompressed_size {
             break;
         }
 
@@ -77,8 +76,8 @@ pub fn decompress_ac18(source: &[u8], decompressed_size: usize) -> Vec<u8> {
             let offset = (((opcode as usize) & 0x0C) >> 2 | (b1 << 2)) + 1;
             let trailing = (opcode & 0x03) as usize;
 
-            copy_match(&mut output, offset, length, decompressed_size);
-            copy_literals(source, &mut si, &mut output, trailing, decompressed_size);
+            output.repeat(offset, length);
+            output.literals(source, &mut si, trailing);
         } else if opcode >= 0x21 {
             // ── Medium match, short length (0x21–0x3F) ──
             let length = (opcode & 0x1F) as usize + 2;
@@ -92,8 +91,8 @@ pub fn decompress_ac18(source: &[u8], decompressed_size: usize) -> Vec<u8> {
             let offset = ((b1 >> 2) | (b2 << 6)) + 1;
             let trailing = b1 & 0x03;
 
-            copy_match(&mut output, offset, length, decompressed_size);
-            copy_literals(source, &mut si, &mut output, trailing, decompressed_size);
+            output.repeat(offset, length);
+            output.literals(source, &mut si, trailing);
         } else if opcode == 0x20 {
             // ── Medium match, extended length ──
             let length = read_ext_length(source, &mut si) + 0x21;
@@ -107,8 +106,8 @@ pub fn decompress_ac18(source: &[u8], decompressed_size: usize) -> Vec<u8> {
             let offset = ((b1 >> 2) | (b2 << 6)) + 1;
             let trailing = b1 & 0x03;
 
-            copy_match(&mut output, offset, length, decompressed_size);
-            copy_literals(source, &mut si, &mut output, trailing, decompressed_size);
+            output.repeat(offset, length);
+            output.literals(source, &mut si, trailing);
         } else if opcode == 0x11 {
             // ── END marker ──
             break;
@@ -131,8 +130,8 @@ pub fn decompress_ac18(source: &[u8], decompressed_size: usize) -> Vec<u8> {
             let offset = ((b1 >> 2) | (b2 << 6) | ((opcode as usize & 0x08) << 11)) + 0x4000;
             let trailing = b1 & 0x03;
 
-            copy_match(&mut output, offset, length, decompressed_size);
-            copy_literals(source, &mut si, &mut output, trailing, decompressed_size);
+            output.repeat(offset, length);
+            output.literals(source, &mut si, trailing);
         } else {
             // ── Literal run (0x00–0x0F, after match with trailing=0) ──
             let count = if opcode == 0x00 {
@@ -140,12 +139,11 @@ pub fn decompress_ac18(source: &[u8], decompressed_size: usize) -> Vec<u8> {
             } else {
                 opcode as usize + 3
             };
-            copy_literals(source, &mut si, &mut output, count, decompressed_size);
+            output.literals(source, &mut si, count);
         }
     }
 
-    output.truncate(decompressed_size);
-    output
+    output.finish()
 }
 
 /// Read an extended length value from the compressed stream.
@@ -172,38 +170,100 @@ fn read_ext_length(source: &[u8], si: &mut usize) -> usize {
     total
 }
 
-/// Copy literal bytes from the compressed source to the output.
-#[inline]
-fn copy_literals(
-    source: &[u8],
-    si: &mut usize,
-    output: &mut Vec<u8>,
-    count: usize,
-    max_size: usize,
-) {
-    let n = count
-        .min(source.len().saturating_sub(*si))
-        .min(max_size.saturating_sub(output.len()));
-    output.extend_from_slice(&source[*si..*si + n]);
-    *si += n;
+/// Bytes that may be written past the end of a run. Most runs are a few bytes
+/// long, and moving eight at once is much cheaper than a call to copy three.
+const SLACK: usize = 8;
+
+/// The decompressed bytes so far, in a buffer with room to overshoot.
+struct Output {
+    buffer: Vec<u8>,
+    len: usize,
+    limit: usize,
 }
 
-/// Copy a match from earlier in the output buffer (back-reference).
-#[inline]
-fn copy_match(output: &mut Vec<u8>, offset: usize, length: usize, max_size: usize) {
-    let n = length.min(max_size.saturating_sub(output.len()));
-    let mut from = output.len().saturating_sub(offset);
-    if from == output.len() {
-        // Nothing to refer to (empty output or offset 0): emit zeros.
-        output.resize(output.len() + n, 0);
-        return;
+impl Output {
+    fn new(limit: usize) -> Self {
+        Self {
+            buffer: vec![0; limit.min(MAX_DATA_PAGE_SIZE - SLACK) + SLACK],
+            len: 0,
+            limit,
+        }
     }
-    let mut left = n;
-    while left > 0 {
-        let take = left.min(output.len() - from);
-        output.extend_from_within(from..from + take);
-        from += take;
-        left -= take;
+
+    /// Make room for a run of `count` bytes, shortened to what the limit
+    /// leaves.
+    #[inline]
+    fn reserve(&mut self, count: usize) -> usize {
+        let count = count.min(self.limit.saturating_sub(self.len));
+        let needed = self.len + count + SLACK;
+        if needed > self.buffer.len() {
+            self.grow(needed);
+        }
+        count
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self, needed: usize) {
+        self.buffer.resize(needed.max(self.buffer.len() * 2), 0);
+    }
+
+    /// Copy the eight bytes at `from` to `to`.
+    #[inline(always)]
+    fn move_word(&mut self, from: usize, to: usize) {
+        let mut word = [0u8; 8];
+        word.copy_from_slice(&self.buffer[from..from + 8]);
+        self.buffer[to..to + 8].copy_from_slice(&word);
+    }
+
+    /// Append literal bytes from the compressed source.
+    #[inline]
+    fn literals(&mut self, source: &[u8], si: &mut usize, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let count = self.reserve(count.min(source.len().saturating_sub(*si)));
+        let at = self.len;
+        match source.get(*si..*si + 8) {
+            Some(word) if count <= 8 => self.buffer[at..at + 8].copy_from_slice(word),
+            _ => self.buffer[at..at + count].copy_from_slice(&source[*si..*si + count]),
+        }
+        self.len += count;
+        *si += count;
+    }
+
+    /// Append a match: `length` bytes that start `offset` bytes back. It may
+    /// reach into itself, which repeats the bytes in between.
+    #[inline]
+    fn repeat(&mut self, offset: usize, length: usize) {
+        let count = self.reserve(length);
+        let to = self.len;
+        // Never further back than there is output; without any, emit zeros.
+        let back = offset.min(to);
+        let from = to - back;
+        self.len += count;
+        if back >= 8 {
+            if count > 64 && back >= count {
+                self.buffer.copy_within(from..from + count, to);
+                return;
+            }
+            let mut done = 0;
+            while done < count {
+                self.move_word(from + done, to + done);
+                done += 8;
+            }
+        } else if back == 0 {
+            self.buffer[to..to + count].fill(0);
+        } else {
+            for i in 0..count {
+                self.buffer[to + i] = self.buffer[from + i];
+            }
+        }
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        self.buffer.truncate(self.len);
+        self.buffer
     }
 }
 
@@ -339,7 +399,17 @@ mod tests {
         assert_eq!(si, 3);
     }
 
-    /// The byte-at-a-time copy `copy_match` has to agree with.
+    /// Output that already holds `bytes`.
+    fn output_of(bytes: &[u8], limit: usize) -> Output {
+        let mut output = Output::new(limit);
+        output.buffer = bytes.to_vec();
+        // What an earlier run may have left past its end.
+        output.buffer.resize(bytes.len() + SLACK, 0xEE);
+        output.len = bytes.len();
+        output
+    }
+
+    /// The byte-at-a-time copy `Output::repeat` has to agree with.
     fn copy_match_bytewise(output: &mut Vec<u8>, offset: usize, length: usize, max_size: usize) {
         let start = output.len().saturating_sub(offset);
         for i in 0..length {
@@ -353,14 +423,15 @@ mod tests {
 
     #[test]
     fn copy_match_agrees_with_a_bytewise_copy() {
-        let prefix: Vec<u8> = (1..=9).collect();
-        for len in 0..=prefix.len() {
-            for offset in 0..=12 {
-                for length in 0..=30 {
-                    for max_size in [0, len, len + 1, len + length / 2, len + length, 64] {
-                        let mut fast = prefix[..len].to_vec();
-                        let mut slow = fast.clone();
-                        copy_match(&mut fast, offset, length, max_size);
+        let prefix: Vec<u8> = (1..=200).collect();
+        for len in (0..=20).chain([80, 200]) {
+            for offset in (0..=20).chain([70, 90, 200]) {
+                for length in (0..=30).chain([64, 65, 72, 100, 300]) {
+                    for max_size in [0, len, len + 1, len + length / 2, len + length, 600] {
+                        let mut slow = prefix[..len].to_vec();
+                        let mut fast = output_of(&slow, max_size);
+                        fast.repeat(offset, length);
+                        let fast = fast.finish();
                         copy_match_bytewise(&mut slow, offset, length, max_size);
                         assert_eq!(fast, slow, "{len} {offset} {length} {max_size}");
                     }
@@ -383,9 +454,9 @@ mod tests {
         for (source_len, start, count, max_size, copied) in cases {
             let source: Vec<u8> = (1..=source_len).collect();
             let mut si = start;
-            let mut output = Vec::new();
-            copy_literals(&source, &mut si, &mut output, count, max_size);
-            assert_eq!(output, source[start..start + copied]);
+            let mut output = Output::new(max_size);
+            output.literals(&source, &mut si, count);
+            assert_eq!(output.finish(), source[start..start + copied]);
             assert_eq!(si, start + copied);
         }
     }
