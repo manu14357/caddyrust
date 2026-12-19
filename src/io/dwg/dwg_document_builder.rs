@@ -628,6 +628,75 @@ impl ClassNames {
     }
 }
 
+/// Whether a record can change what is drawn: an entity, or one of the kinds
+/// of objects that the display compiler, or a step that completes entities
+/// after reading, looks up. The others (constraints, dynamic-block parameters,
+/// materials, plot settings, ...) are skipped when reading for display.
+fn is_drawn_record(
+    raw_type_code: i16,
+    type_code: i16,
+    entity_class_numbers: &std::collections::HashSet<i16>,
+    class_names: &ClassNames,
+    has_section_marks: bool,
+) -> bool {
+    if type_code < 500 {
+        return is_entity_type(type_code)
+            || matches!(
+                type_code,
+                OBJ_DICTIONARY
+                    | OBJ_DICTIONARYWDFLT
+                    | OBJ_DICTIONARYVAR
+                    | OBJ_LAYOUT
+                    | OBJ_SORTENTSTABLE
+                    | OBJ_SPATIALFILTER
+                    | OBJ_IMAGEDEF
+                    | OBJ_PDFDEFINITION
+                    | OBJ_DWFDEFINITION
+                    | OBJ_DGNDEFINITION
+                    | OBJ_WIPEOUTVARIABLES
+                    | OBJ_MLINESTYLE
+                    | OBJ_TABLESTYLE
+                    | OBJ_VISUALSTYLE
+                    | OBJ_DBCOLOR
+                    | OBJ_SCALE
+            );
+    }
+    entity_class_numbers.contains(&type_code)
+        || class_names.dxf.get(&raw_type_code).is_some_and(|name| {
+            crate::classes::arch::is_architecture_name(name)
+                || ["NAVISWORKSMODELDEF", "COORDINATION_MODEL_DEFINITION"]
+                    .iter()
+                    .any(|drawn| name.eq_ignore_ascii_case(drawn))
+                || (has_section_marks
+                    && ["ACDBSECTIONVIEWSTYLE", "SECTIONVIEWSTYLE"]
+                        .iter()
+                        .any(|drawn| name.eq_ignore_ascii_case(drawn)))
+        })
+}
+
+/// The XRecords that a dictionary files under a name the display compiler, or
+/// a step that completes entities after reading, reads them by.
+fn drawn_xrecords(document: &CadDocument) -> HashSet<Handle> {
+    document
+        .objects
+        .values()
+        .filter_map(|object| match object {
+            crate::objects::ObjectType::Dictionary(dictionary) => Some(&dictionary.entries),
+            _ => None,
+        })
+        .flatten()
+        .filter(|(name, _)| {
+            // R14 dictionaries can have stray bytes after a name.
+            let starts_with = |key: &str| {
+                name.get(..key.len())
+                    .is_some_and(|start| start.eq_ignore_ascii_case(key))
+            };
+            starts_with("ACAD_XREC_ROUNDTRIP") || starts_with("ACAD_MLATT")
+        })
+        .map(|(_, handle)| *handle)
+        .collect()
+}
+
 struct Pass2Chunk {
     output: Pass2Output,
     pending: PendingPolylines,
@@ -2321,11 +2390,37 @@ impl DwgDocumentBuilder {
         // Pending attribute entities keyed by owner (INSERT) handle.
         let mut pending_attributes: HashMap<u64, Vec<AttributeEntity>> = HashMap::new();
         let mut entity_next_handles = HashMap::new();
-        let pass2_records: Vec<(u64, usize, i16, i16)> = record_catalog
+        let has_section_marks = self.for_display
+            && record_catalog.iter().any(|(_, _, raw_type_code, _)| {
+                class_names.dxf.get(raw_type_code).is_some_and(|name| {
+                    name.to_ascii_uppercase().contains("SECTIONSYMBOL")
+                })
+            });
+        let mut pass2_records: Vec<(u64, usize, i16, i16)> = record_catalog
             .iter()
             .copied()
-            .filter(|(_, _, _, type_code)| !is_table_type(*type_code))
+            .filter(|&(_, _, raw_type_code, type_code)| {
+                !is_table_type(type_code)
+                    && (!self.for_display
+                        || is_drawn_record(
+                            raw_type_code,
+                            type_code,
+                            &entity_class_numbers,
+                            &class_names,
+                            has_section_marks,
+                        ))
+            })
             .collect();
+        // When reading for display, XRecords are read last: only those that a
+        // dictionary names as something to draw from.
+        let mut late_records = Vec::new();
+        if self.for_display {
+            late_records = record_catalog
+                .iter()
+                .copied()
+                .filter(|&(_, _, _, type_code)| type_code == OBJ_XRECORD)
+                .collect();
+        }
         // LIGHT's optional IES/photometric tail is controlled by the
         // LIGHTINGUNITS entry in AcDbVariableDictionary, not by record length.
         // Resolve the dictionary variable before the parallel entity pass so a
@@ -2395,329 +2490,337 @@ impl DwgDocumentBuilder {
         let pass2_total = pass2_records.len().max(1);
         let mut pass2_done = 0usize;
         let capture_raw = std::env::var_os("CADDYRUST_RAW_ALL").is_some();
-        for batch in pass2_records.chunks(batch_size) {
-            let decode_started = web_time::Instant::now();
-            let chunks: Vec<Pass2Chunk> = map_chunks(batch, chunk_size, |records| {
-                let mut chunk = Pass2Chunk::new(
-                    source_version,
-                    model_space_block_handle,
-                    paper_space_block_handle,
-                    records.len(),
-                );
-                for &(handle, offset, raw_type_code, type_code) in records {
-                    let (_, mut reader) = match self.obj_reader.read_record_at(offset) {
-                        Ok(record) => record,
-                        Err(error) => {
-                            chunk.failures.push(RecordFailure {
-                                    code: "record-read-failed",
-                                    handle,
-                                    offset,
-                                    raw_type_code,
-                                    recoverable: false,
-                                    message: format!(
-                                        "Could not read record at handle {handle:#X}, type_code={type_code}: {error}"
-                                    ),
-                                });
-                            continue;
-                        }
-                    };
-                    // Dynamic-block and associative records keep their source
-                    // bytes: the writer copies them verbatim while the modeled
-                    // object still equals its read-time snapshot, since the
-                    // models do not cover every bit strict readers expect.
-                    if capture_raw
-                        || class_names.dxf.get(&raw_type_code).is_some_and(|name| {
-                            matches!(name.as_str(), "ACSH_EXTRUSION_CLASS" | "DIMASSOC")
-                                || crate::objects::is_associative_object_name(name)
-                                || crate::objects::is_dynamic_block_object_name(name)
-                        })
-                    {
-                        chunk.raw_records.push((
-                            handle,
-                            raw_type_code,
-                            reader.raw_merged_data(),
-                            reader.get_handle_bits(),
-                        ));
-                    }
-                    let entity_start = chunk.output.entities.len();
-                    let section_style = chunk.output.section_view_style.clone();
-                    let section_reps = chunk.output.section_view_reps.len();
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        self.process_pass2_record(
-                            handle,
-                            raw_type_code,
-                            type_code,
-                            &mut reader,
-                            &mut chunk.output,
-                            &maps,
-                            &mut chunk.pending,
-                            &mut chunk.pending_attributes,
-                            &entity_class_numbers,
-                            &class_names,
-                            photometric_lighting,
-                        );
-                    }));
-                    for mut warning in reader.take_leader_diagnostics() {
-                        warning.source_offset = Some(offset as u64);
-                        warning.source_offset_basis = Some("object-section-byte".into());
-                        warning.section = Some("AcDb:AcDbObjects".into());
-                        warning.record_handle = Some(handle);
-                        warning.record_type =
-                            Some(Self::record_type_name(&class_names, raw_type_code));
-                        push_read_diagnostic(&mut chunk.leader_diagnostics, warning);
-                    }
-                    if let Some(message) = reader
-                        .check_error()
-                        .err()
-                        .map(|error| error.to_string())
-                        .or_else(|| {
-                            result
-                                .as_ref()
-                                .err()
-                                .map(|payload| crate::io::dwg::unwind_message(payload.as_ref()))
-                        })
-                    {
-                        let non_entity = raw_type_code >= 500
-                            && !entity_class_numbers.contains(&raw_type_code)
-                            && !is_entity_type(type_code);
-                        let auxiliary = Self::is_recoverable_auxiliary_class(
-                            &class_names,
-                            raw_type_code,
-                            type_code,
-                        );
-                        // Strict mode keeps only the known auxiliary set, and
-                        // that failure is still reported. Failsafe keeps every
-                        // non-entity whose framing and common data survived,
-                        // so one bad payload does not drop the record or abort
-                        // the process.
-                        let recovered = (non_entity && (self.failsafe || auxiliary))
-                            .then(|| {
-                                self.recover_auxiliary_object(
-                                    handle,
-                                    raw_type_code,
-                                    type_code,
-                                    offset,
-                                    &class_names,
-                                )
+        loop {
+            for batch in pass2_records.chunks(batch_size) {
+                let decode_started = web_time::Instant::now();
+                let chunks: Vec<Pass2Chunk> = map_chunks(batch, chunk_size, |records| {
+                    let mut chunk = Pass2Chunk::new(
+                        source_version,
+                        model_space_block_handle,
+                        paper_space_block_handle,
+                        records.len(),
+                    );
+                    for &(handle, offset, raw_type_code, type_code) in records {
+                        let (_, mut reader) = match self.obj_reader.read_record_at(offset) {
+                            Ok(record) => record,
+                            Err(error) => {
+                                chunk.failures.push(RecordFailure {
+                                        code: "record-read-failed",
+                                        handle,
+                                        offset,
+                                        raw_type_code,
+                                        recoverable: false,
+                                        message: format!(
+                                            "Could not read record at handle {handle:#X}, type_code={type_code}: {error}"
+                                        ),
+                                    });
+                                continue;
+                            }
+                        };
+                        // Dynamic-block and associative records keep their source
+                        // bytes: the writer copies them verbatim while the modeled
+                        // object still equals its read-time snapshot, since the
+                        // models do not cover every bit strict readers expect.
+                        if capture_raw
+                            || !self.for_display && class_names.dxf.get(&raw_type_code).is_some_and(|name| {
+                                matches!(name.as_str(), "ACSH_EXTRUSION_CLASS" | "DIMASSOC")
+                                    || crate::objects::is_associative_object_name(name)
+                                    || crate::objects::is_dynamic_block_object_name(name)
                             })
-                            .flatten();
-                        let recoverable = recovered.is_some() && (self.failsafe || auxiliary);
-                        // Never commit fabricated entities or expose them to visitors.
-                        chunk.output.entities.truncate(entity_start);
-                        chunk.output.section_view_style = section_style;
-                        chunk.output.section_view_reps.truncate(section_reps);
-                        chunk.output.discard_record(Handle::from(handle));
-                        chunk
-                            .output
-                            .warnings
-                            .retain(|(warning_handle, _)| *warning_handle != handle);
-                        chunk.pending.polylines.retain(|(h, _)| *h != handle);
-                        for vertices in chunk.pending.vertices.values_mut() {
-                            vertices.retain(|vertex| match vertex {
-                                PendingVertex::V2D(data) => data.handle.value() != handle,
-                                PendingVertex::V3D(data, _) => data.handle.value() != handle,
-                                PendingVertex::PfaceFace(data, _) => data.handle.value() != handle,
+                        {
+                            chunk.raw_records.push((
+                                handle,
+                                raw_type_code,
+                                reader.raw_merged_data(),
+                                reader.get_handle_bits(),
+                            ));
+                        }
+                        let entity_start = chunk.output.entities.len();
+                        let section_style = chunk.output.section_view_style.clone();
+                        let section_reps = chunk.output.section_view_reps.len();
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            self.process_pass2_record(
+                                handle,
+                                raw_type_code,
+                                type_code,
+                                &mut reader,
+                                &mut chunk.output,
+                                &maps,
+                                &mut chunk.pending,
+                                &mut chunk.pending_attributes,
+                                &entity_class_numbers,
+                                &class_names,
+                                photometric_lighting,
+                            );
+                        }));
+                        for mut warning in reader.take_leader_diagnostics() {
+                            warning.source_offset = Some(offset as u64);
+                            warning.source_offset_basis = Some("object-section-byte".into());
+                            warning.section = Some("AcDb:AcDbObjects".into());
+                            warning.record_handle = Some(handle);
+                            warning.record_type =
+                                Some(Self::record_type_name(&class_names, raw_type_code));
+                            push_read_diagnostic(&mut chunk.leader_diagnostics, warning);
+                        }
+                        if let Some(message) = reader
+                            .check_error()
+                            .err()
+                            .map(|error| error.to_string())
+                            .or_else(|| {
+                                result
+                                    .as_ref()
+                                    .err()
+                                    .map(|payload| crate::io::dwg::unwind_message(payload.as_ref()))
+                            })
+                        {
+                            let non_entity = raw_type_code >= 500
+                                && !entity_class_numbers.contains(&raw_type_code)
+                                && !is_entity_type(type_code);
+                            let auxiliary = Self::is_recoverable_auxiliary_class(
+                                &class_names,
+                                raw_type_code,
+                                type_code,
+                            );
+                            // Strict mode keeps only the known auxiliary set, and
+                            // that failure is still reported. Failsafe keeps every
+                            // non-entity whose framing and common data survived,
+                            // so one bad payload does not drop the record or abort
+                            // the process.
+                            let recovered = (non_entity && (self.failsafe || auxiliary))
+                                .then(|| {
+                                    self.recover_auxiliary_object(
+                                        handle,
+                                        raw_type_code,
+                                        type_code,
+                                        offset,
+                                        &class_names,
+                                    )
+                                })
+                                .flatten();
+                            let recoverable = recovered.is_some() && (self.failsafe || auxiliary);
+                            // Never commit fabricated entities or expose them to visitors.
+                            chunk.output.entities.truncate(entity_start);
+                            chunk.output.section_view_style = section_style;
+                            chunk.output.section_view_reps.truncate(section_reps);
+                            chunk.output.discard_record(Handle::from(handle));
+                            chunk
+                                .output
+                                .warnings
+                                .retain(|(warning_handle, _)| *warning_handle != handle);
+                            chunk.pending.polylines.retain(|(h, _)| *h != handle);
+                            for vertices in chunk.pending.vertices.values_mut() {
+                                vertices.retain(|vertex| match vertex {
+                                    PendingVertex::V2D(data) => data.handle.value() != handle,
+                                    PendingVertex::V3D(data, _) => data.handle.value() != handle,
+                                    PendingVertex::PfaceFace(data, _) => data.handle.value() != handle,
+                                });
+                            }
+                            chunk.pending.seqends.retain(|_, h| h.value() != handle);
+                            for attributes in chunk.pending_attributes.values_mut() {
+                                attributes
+                                    .retain(|attribute| attribute.common.handle.value() != handle);
+                            }
+                            chunk.raw_records.retain(|(h, ..)| *h != handle);
+                            if let Some((object, common, scale)) = recovered {
+                                let object_handle = Handle::from(handle);
+                                if !common.common.eed_raw.is_empty() {
+                                    chunk
+                                        .output
+                                        .eed_by_handle
+                                        .insert(object_handle, common.common.eed_raw.clone());
+                                }
+                                if let Some(xdic) = common.xdictionary_handle {
+                                    chunk
+                                        .output
+                                        .xdic_by_handle
+                                        .insert(object_handle, Handle::from(xdic));
+                                }
+                                if !common.reactors.is_empty() {
+                                    chunk.output.reactors_by_handle.insert(
+                                        object_handle,
+                                        common.reactors.iter().copied().map(Handle::from).collect(),
+                                    );
+                                }
+                                if common.has_ds_data {
+                                    chunk.output.dwg_data_store_handles.insert(object_handle);
+                                }
+                                if let Some(scale) = scale {
+                                    chunk.output.context_scales.insert(object_handle, scale);
+                                }
+                                chunk.output.objects.insert(object_handle, object);
+                            }
+                            chunk.failures.push(RecordFailure {
+                                code: if recoverable {
+                                    "auxiliary-object-preserved"
+                                } else {
+                                    "record-decode-failed"
+                                },
+                                handle,
+                                offset,
+                                raw_type_code,
+                                recoverable,
+                                message: if recoverable {
+                                    let name = Self::unknown_object_type_name(&class_names, raw_type_code);
+                                    format!(
+                                        "Preserved auxiliary object {name} at handle {handle:#X}, type_code={raw_type_code} as raw DWG data after decode failure: {message}"
+                                    )
+                                } else {
+                                    format!(
+                                        "Invalid record at handle {handle:#X}, type_code={type_code}: {message}"
+                                    )
+                                },
                             });
                         }
-                        chunk.pending.seqends.retain(|_, h| h.value() != handle);
-                        for attributes in chunk.pending_attributes.values_mut() {
-                            attributes
-                                .retain(|attribute| attribute.common.handle.value() != handle);
-                        }
-                        chunk.raw_records.retain(|(h, ..)| *h != handle);
-                        if let Some((object, common, scale)) = recovered {
-                            let object_handle = Handle::from(handle);
-                            if !common.common.eed_raw.is_empty() {
-                                chunk
-                                    .output
-                                    .eed_by_handle
-                                    .insert(object_handle, common.common.eed_raw.clone());
-                            }
-                            if let Some(xdic) = common.xdictionary_handle {
-                                chunk
-                                    .output
-                                    .xdic_by_handle
-                                    .insert(object_handle, Handle::from(xdic));
-                            }
-                            if !common.reactors.is_empty() {
-                                chunk.output.reactors_by_handle.insert(
-                                    object_handle,
-                                    common.reactors.iter().copied().map(Handle::from).collect(),
-                                );
-                            }
-                            if common.has_ds_data {
-                                chunk.output.dwg_data_store_handles.insert(object_handle);
-                            }
-                            if let Some(scale) = scale {
-                                chunk.output.context_scales.insert(object_handle, scale);
-                            }
-                            chunk.output.objects.insert(object_handle, object);
-                        }
-                        chunk.failures.push(RecordFailure {
-                            code: if recoverable {
-                                "auxiliary-object-preserved"
-                            } else {
-                                "record-decode-failed"
-                            },
-                            handle,
-                            offset,
-                            raw_type_code,
-                            recoverable,
-                            message: if recoverable {
-                                let name = Self::unknown_object_type_name(&class_names, raw_type_code);
-                                format!(
-                                    "Preserved auxiliary object {name} at handle {handle:#X}, type_code={raw_type_code} as raw DWG data after decode failure: {message}"
-                                )
-                            } else {
-                                format!(
-                                    "Invalid record at handle {handle:#X}, type_code={type_code}: {message}"
-                                )
-                            },
-                        });
                     }
-                }
-                chunk
-            });
-            decode_seconds += decode_started.elapsed().as_secs_f64();
+                    chunk
+                });
+                decode_seconds += decode_started.elapsed().as_secs_f64();
 
-            let commit_started = web_time::Instant::now();
-            for mut chunk in chunks {
-                if capture_raw {
-                    for (&owner, vertices) in &chunk.pending.vertices {
-                        for vertex in vertices {
-                            document
-                                .raw_record_owners
-                                .insert(vertex.handle().value(), owner);
+                let commit_started = web_time::Instant::now();
+                for mut chunk in chunks {
+                    if capture_raw {
+                        for (&owner, vertices) in &chunk.pending.vertices {
+                            for vertex in vertices {
+                                document
+                                    .raw_record_owners
+                                    .insert(vertex.handle().value(), owner);
+                            }
+                        }
+                        for (&owner, handle) in &chunk.pending.seqends {
+                            document.raw_record_owners.insert(handle.value(), owner);
+                        }
+                        for (&owner, attributes) in &chunk.pending_attributes {
+                            for attribute in attributes {
+                                document
+                                    .raw_record_owners
+                                    .insert(attribute.common.handle.value(), owner);
+                            }
                         }
                     }
-                    for (&owner, handle) in &chunk.pending.seqends {
-                        document.raw_record_owners.insert(handle.value(), owner);
+                    for (handle, type_code, data, handle_bits) in chunk.raw_records.drain(..) {
+                        document.raw_records.insert(
+                            handle,
+                            (
+                                type_code,
+                                std::sync::Arc::new(crate::entities::RawRecord {
+                                    data,
+                                    handle_bits,
+                                    version: self.obj_reader.dxf_version(),
+                                }),
+                            ),
+                        );
                     }
-                    for (&owner, attributes) in &chunk.pending_attributes {
-                        for attribute in attributes {
-                            document
-                                .raw_record_owners
-                                .insert(attribute.common.handle.value(), owner);
+                    decoded_pass2 = decoded_pass2
+                        .saturating_add(chunk.output.entities.len())
+                        .saturating_add(chunk.output.objects.len());
+                    document
+                        .eed_by_handle
+                        .extend(chunk.output.eed_by_handle.drain());
+                    document
+                        .xdic_by_handle
+                        .extend(chunk.output.xdic_by_handle.drain());
+                    document
+                        .reactors_by_handle
+                        .extend(chunk.output.reactors_by_handle.drain());
+                    document
+                        .dwg_data_store_handles
+                        .extend(chunk.output.dwg_data_store_handles.drain());
+                    document
+                        .context_scales
+                        .extend(chunk.output.context_scales.drain());
+                    document
+                        .block_visibility_params
+                        .extend(chunk.output.block_visibility_params.drain());
+                    document
+                        .block_representations
+                        .extend(chunk.output.block_representations.drain());
+                    document.fields.extend(chunk.output.fields.drain());
+                    document
+                        .dgn_ls_definitions
+                        .extend(chunk.output.dgn_ls_definitions.drain());
+                    document
+                        .dgn_ls_components
+                        .extend(chunk.output.dgn_ls_components.drain());
+                    document
+                        .view_rep_refs
+                        .extend(chunk.output.view_rep_refs.drain());
+                    for view_rep in chunk.output.section_view_reps.drain(..) {
+                        if !document.section_view_reps.contains(&view_rep) {
+                            document.section_view_reps.push(view_rep);
                         }
                     }
-                }
-                for (handle, type_code, data, handle_bits) in chunk.raw_records.drain(..) {
-                    document.raw_records.insert(
-                        handle,
-                        (
-                            type_code,
-                            std::sync::Arc::new(crate::entities::RawRecord {
-                                data,
-                                handle_bits,
-                                version: self.obj_reader.dxf_version(),
-                            }),
-                        ),
-                    );
-                }
-                decoded_pass2 = decoded_pass2
-                    .saturating_add(chunk.output.entities.len())
-                    .saturating_add(chunk.output.objects.len());
-                document
-                    .eed_by_handle
-                    .extend(chunk.output.eed_by_handle.drain());
-                document
-                    .xdic_by_handle
-                    .extend(chunk.output.xdic_by_handle.drain());
-                document
-                    .reactors_by_handle
-                    .extend(chunk.output.reactors_by_handle.drain());
-                document
-                    .dwg_data_store_handles
-                    .extend(chunk.output.dwg_data_store_handles.drain());
-                document
-                    .context_scales
-                    .extend(chunk.output.context_scales.drain());
-                document
-                    .block_visibility_params
-                    .extend(chunk.output.block_visibility_params.drain());
-                document
-                    .block_representations
-                    .extend(chunk.output.block_representations.drain());
-                document.fields.extend(chunk.output.fields.drain());
-                document
-                    .dgn_ls_definitions
-                    .extend(chunk.output.dgn_ls_definitions.drain());
-                document
-                    .dgn_ls_components
-                    .extend(chunk.output.dgn_ls_components.drain());
-                document
-                    .view_rep_refs
-                    .extend(chunk.output.view_rep_refs.drain());
-                for view_rep in chunk.output.section_view_reps.drain(..) {
-                    if !document.section_view_reps.contains(&view_rep) {
-                        document.section_view_reps.push(view_rep);
+                    if document.section_view_style.is_none() {
+                        document.section_view_style = chunk.output.section_view_style.take();
                     }
-                }
-                if document.section_view_style.is_none() {
-                    document.section_view_style = chunk.output.section_view_style.take();
-                }
-                document.objects.extend(chunk.output.objects.drain());
-                entity_next_handles.extend(chunk.output.entity_next_handles.drain());
-                if let Some(visit) = visit.as_deref_mut() {
-                    accept_loaded_entity_batch(document, visit, &mut chunk.output.entities);
-                } else {
-                    document.add_loaded_entity_batch(&mut chunk.output.entities);
-                }
-                for (owner, mut vertices) in chunk.pending.vertices.drain() {
-                    pending
-                        .vertices
-                        .entry(owner)
-                        .or_default()
-                        .append(&mut vertices);
-                }
-                pending.seqends.extend(chunk.pending.seqends.drain());
-                pending
-                    .vertex_order
-                    .extend(chunk.pending.vertex_order.drain());
-                pending.polylines.append(&mut chunk.pending.polylines);
-                for (owner, mut attributes) in chunk.pending_attributes.drain() {
-                    pending_attributes
-                        .entry(owner)
-                        .or_default()
-                        .append(&mut attributes);
-                }
-                for warning in chunk.leader_diagnostics {
-                    push_read_diagnostic(&mut leader_diagnostics, warning);
-                }
-                for failure in chunk.failures {
-                    if !failure.recoverable {
-                        skipped_pass2 += 1;
-                    }
-                    self.notifications
-                        .notify(NotificationType::Error, failure.message.clone());
-                    let mut diagnostic =
-                        ReadDiagnostic::new(failure.code, ReadStage::RecordStream, failure.message);
-                    diagnostic.source_offset = Some(failure.offset as u64);
-                    diagnostic.source_offset_basis = Some("object-section-byte".to_string());
-                    diagnostic.section = Some("AcDb:AcDbObjects".to_string());
-                    diagnostic.record_handle = Some(failure.handle);
-                    diagnostic.record_type =
-                        Some(Self::record_type_name(&class_names, failure.raw_type_code));
-                    if failure.recoverable {
-                        push_read_diagnostic(&mut preserved_diagnostics, diagnostic);
+                    document.objects.extend(chunk.output.objects.drain());
+                    entity_next_handles.extend(chunk.output.entity_next_handles.drain());
+                    if let Some(visit) = visit.as_deref_mut() {
+                        accept_loaded_entity_batch(document, visit, &mut chunk.output.entities);
                     } else {
+                        document.add_loaded_entity_batch(&mut chunk.output.entities);
+                    }
+                    for (owner, mut vertices) in chunk.pending.vertices.drain() {
+                        pending
+                            .vertices
+                            .entry(owner)
+                            .or_default()
+                            .append(&mut vertices);
+                    }
+                    pending.seqends.extend(chunk.pending.seqends.drain());
+                    pending
+                        .vertex_order
+                        .extend(chunk.pending.vertex_order.drain());
+                    pending.polylines.append(&mut chunk.pending.polylines);
+                    for (owner, mut attributes) in chunk.pending_attributes.drain() {
+                        pending_attributes
+                            .entry(owner)
+                            .or_default()
+                            .append(&mut attributes);
+                    }
+                    for warning in chunk.leader_diagnostics {
+                        push_read_diagnostic(&mut leader_diagnostics, warning);
+                    }
+                    for failure in chunk.failures {
+                        if !failure.recoverable {
+                            skipped_pass2 += 1;
+                        }
+                        self.notifications
+                            .notify(NotificationType::Error, failure.message.clone());
+                        let mut diagnostic =
+                            ReadDiagnostic::new(failure.code, ReadStage::RecordStream, failure.message);
+                        diagnostic.source_offset = Some(failure.offset as u64);
+                        diagnostic.source_offset_basis = Some("object-section-byte".to_string());
+                        diagnostic.section = Some("AcDb:AcDbObjects".to_string());
+                        diagnostic.record_handle = Some(failure.handle);
+                        diagnostic.record_type =
+                            Some(Self::record_type_name(&class_names, failure.raw_type_code));
+                        if failure.recoverable {
+                            push_read_diagnostic(&mut preserved_diagnostics, diagnostic);
+                        } else {
+                            push_read_diagnostic(&mut diagnostics, diagnostic);
+                        }
+                    }
+                    for (warning_handle, message) in chunk.output.warnings.drain(..) {
+                        self.notifications
+                            .notify(NotificationType::Warning, message.clone());
+                        let mut diagnostic =
+                            ReadDiagnostic::new("mesh-face-budget", ReadStage::RecordStream, message);
+                        diagnostic.record_handle = Some(warning_handle);
+                        diagnostic.section = Some("AcDb:AcDbObjects".to_string());
                         push_read_diagnostic(&mut diagnostics, diagnostic);
                     }
                 }
-                for (warning_handle, message) in chunk.output.warnings.drain(..) {
-                    self.notifications
-                        .notify(NotificationType::Warning, message.clone());
-                    let mut diagnostic =
-                        ReadDiagnostic::new("mesh-face-budget", ReadStage::RecordStream, message);
-                    diagnostic.record_handle = Some(warning_handle);
-                    diagnostic.section = Some("AcDb:AcDbObjects".to_string());
-                    push_read_diagnostic(&mut diagnostics, diagnostic);
-                }
+                commit_seconds += commit_started.elapsed().as_secs_f64();
+                pass2_done = pass2_done.saturating_add(batch.len());
+                let value = 110u32 + ((pass2_done as u64 * 760) / pass2_total as u64) as u32;
+                self.report_progress(value.min(870) as u16);
             }
-            commit_seconds += commit_started.elapsed().as_secs_f64();
-            pass2_done = pass2_done.saturating_add(batch.len());
-            let value = 110u32 + ((pass2_done as u64 * 760) / pass2_total as u64) as u32;
-            self.report_progress(value.min(870) as u16);
+            if late_records.is_empty() {
+                break;
+            }
+            let drawn = drawn_xrecords(document);
+            pass2_records = std::mem::take(&mut late_records);
+            pass2_records.retain(|&(handle, ..)| drawn.contains(&Handle::from(handle)));
         }
         if perf {
             eprintln!(
@@ -2973,42 +3076,6 @@ impl DwgDocumentBuilder {
         // Material model while retaining the XRECORD as the authoritative
         // on-disk representation.
         document.resolve_xrecord_backed_properties();
-
-        // ── Post-pass: cache each RasterImage's path from its IMAGEDEF ──
-        //
-        // An IMAGE entity carries no path of its own — the referenced
-        // ImageDefinition object holds it (the entity's `file_path` is only a
-        // convenience cache). Copy it across so rendering and loading can see
-        // the path directly: a resolvable local image loads its pixels, and an
-        // unresolved reference (a URL, a missing file) can show its path as
-        // text instead of a blank frame.
-        {
-            let def_paths: HashMap<Handle, String> = document
-                .objects
-                .iter()
-                .filter_map(|(h, o)| match o {
-                    crate::objects::ObjectType::ImageDefinition(d) if !d.file_name.is_empty() => {
-                        Some((*h, d.file_name.clone()))
-                    }
-                    _ => None,
-                })
-                .collect();
-            if !def_paths.is_empty() {
-                for entity in &mut document.entities {
-                    let needs = matches!(&**entity, EntityType::RasterImage(im)
-                        if im.file_path.is_empty()
-                            && im.definition_handle.is_some_and(|h| def_paths.contains_key(&h)));
-                    if !needs {
-                        continue;
-                    }
-                    if let EntityType::RasterImage(im) = std::sync::Arc::make_mut(entity) {
-                        if let Some(p) = im.definition_handle.and_then(|h| def_paths.get(&h)) {
-                            im.file_path = p.clone();
-                        }
-                    }
-                }
-            }
-        }
 
         // ── Post-pass: cache each RasterImage's path from its IMAGEDEF ──
         //
@@ -3597,10 +3664,12 @@ impl DwgDocumentBuilder {
             // keep one of their preallocated low handles when the source uses
             // that handle for a different record. Prefer the source record and
             // move only the synthetic table entry.
-            let source_records: HashSet<u64> = record_catalog
-                .iter()
-                .map(|(handle, _, _, _)| *handle)
-                .collect();
+            // In handle order, as it was catalogued.
+            let is_source_record = |handle: Handle| {
+                record_catalog
+                    .binary_search_by_key(&handle.value(), |&(handle, ..)| handle)
+                    .is_ok()
+            };
             let mut source_views = HashSet::new();
             let mut source_ucss = HashSet::new();
             let mut source_vports = HashSet::new();
@@ -3627,7 +3696,7 @@ impl DwgDocumentBuilder {
             }
             let collides = |handle: Handle, source_entries: &HashSet<u64>| {
                 !handle.is_null()
-                    && source_records.contains(&handle.value())
+                    && is_source_record(handle)
                     && !source_entries.contains(&handle.value())
             };
 
@@ -3826,15 +3895,9 @@ impl DwgDocumentBuilder {
         // handle now occupied by a table entry or ordinary object (0718 uses
         // its Standard DIMSTYLE as *Paper_Space's BLOCK marker). Rehome only
         // those colliding markers; the writer will synthesize their records.
-        let mut occupied: std::collections::HashSet<Handle> =
-            document.objects.keys().copied().collect();
-        occupied.extend(document.entities().filter_map(|entity| {
-            (!matches!(
-                entity,
-                crate::entities::EntityType::Block(_) | crate::entities::EntityType::BlockEnd(_)
-            ))
-            .then_some(entity.common().handle)
-        }));
+        // Objects and entities are looked up where they are; this set holds
+        // the rest: tables, their entries and the markers given out so far.
+        let mut occupied: std::collections::HashSet<Handle> = Default::default();
         for handle in [
             document.block_records.handle(),
             document.layers.handle(),
@@ -3861,9 +3924,12 @@ impl DwgDocumentBuilder {
         occupied.extend(document.vx_table.iter().map(|entry| entry.handle));
         fn allocate_marker(
             occupied: &mut std::collections::HashSet<Handle>,
+            is_record: &impl Fn(Handle) -> bool,
             next_handle: &mut u64,
         ) -> Handle {
-            while occupied.contains(&Handle::new(*next_handle)) {
+            while occupied.contains(&Handle::new(*next_handle))
+                || is_record(Handle::new(*next_handle))
+            {
                 *next_handle += 1;
             }
             let handle = Handle::new(*next_handle);
@@ -3871,17 +3937,35 @@ impl DwgDocumentBuilder {
             occupied.insert(handle);
             handle
         }
+        let (objects, entities, entity_index) = (
+            &document.objects,
+            &document.entities,
+            &document.entity_index,
+        );
+        let is_record = |handle: Handle| {
+            objects.contains_key(&handle)
+                || entity_index.get(&handle).is_some_and(|&index| {
+                    !matches!(
+                        entities[index].as_ref(),
+                        EntityType::Block(_) | EntityType::BlockEnd(_)
+                    )
+                })
+        };
         let mut next_handle = document.header.handle_seed.max(1);
         for record in document.block_records.iter_mut() {
             if record.block_entity_handle.is_null()
                 || occupied.contains(&record.block_entity_handle)
+                || is_record(record.block_entity_handle)
             {
-                record.block_entity_handle = allocate_marker(&mut occupied, &mut next_handle);
+                record.block_entity_handle = allocate_marker(&mut occupied, &is_record, &mut next_handle);
             } else {
                 occupied.insert(record.block_entity_handle);
             }
-            if record.block_end_handle.is_null() || occupied.contains(&record.block_end_handle) {
-                record.block_end_handle = allocate_marker(&mut occupied, &mut next_handle);
+            if record.block_end_handle.is_null()
+                || occupied.contains(&record.block_end_handle)
+                || is_record(record.block_end_handle)
+            {
+                record.block_end_handle = allocate_marker(&mut occupied, &is_record, &mut next_handle);
             } else {
                 occupied.insert(record.block_end_handle);
             }
@@ -4080,7 +4164,9 @@ impl DwgDocumentBuilder {
             );
         }
 
-        source_state_diagnostics(document, &mut diagnostics);
+        if !self.for_display {
+            source_state_diagnostics(document, &mut diagnostics);
+        }
 
         // Strict reads use the first diagnostic to explain a skipped record.
         // Append leader warnings after existing diagnostics so they cannot
@@ -5677,7 +5763,7 @@ impl DwgDocumentBuilder {
                     // DWG keeps no source application; the object's storage
                     // names it.
                     e.source_application =
-                        crate::entities::ole_user_type(&e.encoded_payload()).unwrap_or_default();
+                        crate::entities::ole_user_type(&data.data).unwrap_or_default();
                     let _ = document.add_entity(EntityType::Ole2Frame(Box::new(e)));
                 }
 

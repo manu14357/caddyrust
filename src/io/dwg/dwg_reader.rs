@@ -359,7 +359,10 @@ pub struct DwgReadOptions {
     pub skip_roundtrip_data: bool,
     /// When `true`, leave out what only matters for editing or saving the
     /// drawing: the bytes of [`Self::skip_roundtrip_data`], the XDATA of
-    /// applications other than `ACAD` on entities, and the XDATA of objects.
+    /// applications other than `ACAD` on entities, the XDATA of objects,
+    /// the objects that nothing is drawn from (constraints, dynamic-block
+    /// parameters, materials, groups, plot settings, ...), the preview image,
+    /// the summary information and the diagnostics about the model's state.
     /// What [`crate::render::compile`] draws is the same.
     #[cfg_attr(feature = "serde", serde(default))]
     pub for_display: bool,
@@ -1542,7 +1545,8 @@ impl<R: Read + Seek> DwgReader<R> {
                     && s.page_count == 0
                     && s.pages.is_empty()
             });
-        if !empty_sparse_dependencies
+        if !self.options.for_display
+            && !empty_sparse_dependencies
             && info
                 .section_descriptors
                 .iter()
@@ -1753,7 +1757,7 @@ impl<R: Read + Seek> DwgReader<R> {
                 acds_modeler_bodies(&acds_buf),
                 self.options.defer_solid_reference_point,
             );
-            let fingerprint = super::sab_fingerprint(document.entities().filter_map(|entity| {
+            let fingerprint = (!self.options.for_display).then(|| super::sab_fingerprint(document.entities().filter_map(|entity| {
                 let acis = match entity {
                     crate::entities::EntityType::Solid3D(entity) => &entity.acis_data,
                     crate::entities::EntityType::Region(entity) => &entity.acis_data,
@@ -1763,9 +1767,12 @@ impl<R: Read + Seek> DwgReader<R> {
                 };
                 (!acis.sab_data.is_empty())
                     .then_some((entity.common().handle, acis.sab_data.as_slice()))
-            }));
-            document.raw_acds_data = Some(std::sync::Arc::new(acds_buf));
-            document.raw_acds_fingerprint = fingerprint;
+            })));
+            // Both are for saving the section again.
+            if let Some(fingerprint) = fingerprint {
+                document.raw_acds_data = Some(std::sync::Arc::new(acds_buf));
+                document.raw_acds_fingerprint = fingerprint;
+            }
             if attached > 0 {
                 self.notifications.notify(
                     NotificationType::Warning,
@@ -1782,7 +1789,7 @@ impl<R: Read + Seek> DwgReader<R> {
         //    offset in the header's preview seeker (all versions), wrapped in a
         //    sentinel-bracketed container. Best-effort: a malformed or absent
         //    preview simply leaves `document.preview` as `None`.
-        if info.preview_address > 0 {
+        if info.preview_address > 0 && !self.options.for_display {
             let base = info.preview_address as u64;
             if self.stream.seek(SeekFrom::Start(base)).is_ok() {
                 let mut head = [0u8; 20];
@@ -1816,7 +1823,9 @@ impl<R: Read + Seek> DwgReader<R> {
 
         // Document summary information (Author/Title/Subject/… → the
         // Document-category dynamic-text fields).
-        if let Ok(buf) = self.get_section_buffer("AcDb:SummaryInfo", &info) {
+        if self.options.for_display {
+            // Not part of the drawing.
+        } else if let Ok(buf) = self.get_section_buffer("AcDb:SummaryInfo", &info) {
             let utf16 = crate::io::dwg::dwg_version::DwgVersion::from_dxf_version(dxf_version)
                 .map(|v| v.r2007_plus())
                 .unwrap_or(true);
@@ -1848,52 +1857,6 @@ impl<R: Read + Seek> DwgReader<R> {
             // Pre-R2004 stores an MTEXT background fill as round-trip EED
             // instead of the native codes (dimension text fills, etc.).
             recover_mtext_bg_roundtrip(&mut document);
-        }
-
-        // 7. Preview / thumbnail image. Stored uncompressed at the raw file
-        //    offset in the header's preview seeker (all versions), wrapped in a
-        //    sentinel-bracketed container. Best-effort: a malformed or absent
-        //    preview simply leaves `document.preview` as `None`.
-        if info.preview_address > 0 {
-            let base = info.preview_address as u64;
-            if self.stream.seek(SeekFrom::Start(base)).is_ok() {
-                let mut head = [0u8; 20];
-                if self.stream.read_exact(&mut head).is_ok() {
-                    if let Some(overall) = crate::io::dwg::preview::overall_size(&head) {
-                        // Guard against a garbage size before allocating.
-                        if overall > 0 && overall < 64 * 1024 * 1024 {
-                            let total = crate::io::dwg::preview::container_len(overall);
-                            // Best-effort: an allocation failure leaves the preview empty.
-                            if let Ok(mut buf) = try_zeroed_vec(total, "DWG preview") {
-                                if self.stream.seek(SeekFrom::Start(base)).is_ok()
-                                    && self.stream.read_exact(&mut buf).is_ok()
-                                {
-                                    document.preview =
-                                        crate::io::dwg::preview::parse_preview(&buf, base);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Record the source path (Filename / FilePath fields) when opened from a
-        // file rather than a bare stream.
-        document.source_path = self.source_path.clone();
-        decode_field_xdata(&mut document);
-        decode_block_units_xdata(&mut document);
-        crate::objects::restore_visual_style_roundtrip(&mut document);
-        crate::objects::restore_table_style_roundtrip(&mut document);
-
-        // Document summary information (Author/Title/Subject/… → the
-        // Document-category dynamic-text fields).
-        if let Ok(buf) = self.get_section_buffer("AcDb:SummaryInfo", &info) {
-            let utf16 = crate::io::dwg::dwg_version::DwgVersion::from_dxf_version(dxf_version)
-                .map(|v| v.r2007_plus())
-                .unwrap_or(true);
-            let encoding = crate::io::dxf::code_page::encoding_from_dwg_code_page(info.code_page);
-            document.summary_info = parse_summary_info(&buf, utf16, encoding);
         }
 
         // Transfer reader notifications to the document so callers can
