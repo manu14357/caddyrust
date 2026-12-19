@@ -185,6 +185,18 @@ pub trait DxfStreamReader {
     #[allow(dead_code)]
     fn peek_code(&mut self) -> Result<Option<i32>>;
 
+    /// Move on to the next pair with group code 0, which the next
+    /// [`Self::read_pair`] returns, or to the end of the stream.
+    fn skip_record(&mut self) -> Result<()> {
+        while let Some(pair) = self.read_pair()? {
+            if pair.code == 0 {
+                self.push_back(pair);
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// Push a pair back to be read again on next read_pair call
     fn push_back(&mut self, pair: DxfCodePair);
 
@@ -268,6 +280,16 @@ impl DxfStreamReader for XDataRecorder {
             }
         }
         Ok(pair)
+    }
+
+    fn skip_record(&mut self) -> Result<()> {
+        while let Some(pair) = self.pending.pop() {
+            if pair.code == 0 {
+                self.pending.push(pair);
+                return Ok(());
+            }
+        }
+        self.inner.skip_record()
     }
 
     fn peek_code(&mut self) -> Result<Option<i32>> {
