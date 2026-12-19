@@ -133,6 +133,25 @@ pub(crate) fn is_symbol_font(name: &str) -> bool {
     name.to_ascii_lowercase().contains("gdt")
 }
 
+/// Width of the letters of a common font, as a factor of the built-in ones.
+///
+/// Only paragraph text is saved with its width. From the widths of thousands
+/// of them; other fonts count as 1.
+pub(crate) fn width_of_font(name: &str) -> f64 {
+    let name = name.rsplit(['/', '\\']).next().unwrap_or(name).to_ascii_lowercase();
+    let name = name.split('.').next().unwrap_or(&name);
+    match name {
+        "txt" | "monotxt" => 1.2,
+        "simplex" => 1.4,
+        "romans" | "romand" | "romanc" | "romant" => 1.25,
+        "complex" => 1.3,
+        "isocp" | "isocp2" | "isocp3" => 0.86,
+        "arial" | "arialuni" => 1.1,
+        "arialn" => 0.91,
+        _ => 1.0,
+    }
+}
+
 /// `text`, written for a tolerancing font, in Unicode.
 pub(crate) fn symbols(text: &str) -> String {
     text.chars()

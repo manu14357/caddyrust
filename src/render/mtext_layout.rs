@@ -262,7 +262,8 @@ fn pieces_of(
         };
         let scale = look.height * look.width_factor;
         if let Some(stack) = &span.stacking {
-            let (upper, lower) = (spell(stack.numerator.trim()), spell(stack.denominator.trim()));
+            let part = |text: &str| spell(&super::text_draw::control_codes(text.trim()).0);
+            let (upper, lower) = (part(&stack.numerator), part(&stack.denominator));
             let (upper_width, lower_width) = (measure(&upper) * scale, measure(&lower) * scale);
             let width = match stack.stacking_type {
                 StackingType::Diagonal => upper_width + lower_width + 0.5 * look.height,

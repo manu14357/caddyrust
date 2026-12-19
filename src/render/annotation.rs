@@ -86,14 +86,7 @@ impl Compiler<'_> {
     /// The lines of paragraph text as single-line texts, and the rules and
     /// fraction bars between them.
     pub(super) fn mtext_parts(&mut self, mtext: &MText) -> Vec<EntityType> {
-        let (style_width, style_oblique) = self
-            .doc
-            .text_styles
-            .get(&mtext.style)
-            .map_or((1.0, 0.0), |style| {
-                let width = style.width_factor;
-                (if width == 0.0 { 1.0 } else { width }, style.oblique_angle)
-            });
+        let (style_width, style_oblique) = self.style_look(&mtext.style);
         let layout = self.fitted_layout(mtext, style_width);
 
         let normal = if mtext.normal.length_squared() > 1e-20 {
@@ -289,6 +282,7 @@ impl Compiler<'_> {
             }));
         };
         let row_height = height + 2.0 * gap;
+        let letter_width = self.style_look(&text_style).0;
         let mut texts = Vec::new();
         let rows = tolerance.text.replace("^J", "\n").replace("\\P", "\n");
         for (row, cells) in rows.lines().enumerate() {
@@ -306,7 +300,7 @@ impl Compiler<'_> {
                 let mut mtext = MText::with_value(cell, Vector3::ZERO).with_height(height);
                 mtext.style = text_style.clone();
                 mtext.attachment_point = crate::entities::AttachmentPoint::MiddleLeft;
-                let width = lay_out(&mtext, 1.0, 1.0, &mut |text| self.advance(&text_style, text))
+                let width = lay_out(&mtext, letter_width, 1.0, &mut |text| self.advance(&text_style, text))
                     .width
                     .max(height);
                 mtext.common = ink.clone();
@@ -328,6 +322,14 @@ impl Compiler<'_> {
         parts
     }
 
+    /// Width factor and slant of a text style.
+    fn style_look(&self, style: &str) -> (f64, f64) {
+        self.doc.text_styles.get(style).map_or((1.0, 0.0), |style| {
+            let width = style.width_factor;
+            (if width == 0.0 { 1.0 } else { width }, style.oblique_angle)
+        })
+    }
+
     /// Width of `text` in `style`, in text heights at width factor 1.
     fn advance(&mut self, style: &str, text: &str) -> f64 {
         if text.is_empty() {
@@ -338,9 +340,12 @@ impl Compiler<'_> {
         } else {
             text.to_string()
         };
+        // The factor of the style is part of the layout.
+        let width = self.style_look(style).0;
         self.text_advance(&Text {
             value: spelled,
             height: 1.0,
+            width_factor: 1.0 / width,
             style: style.to_string(),
             ..Text::default()
         })

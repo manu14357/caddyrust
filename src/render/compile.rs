@@ -260,9 +260,8 @@ pub(super) struct Compiler<'a> {
     font_files: &'a [(String, Vec<u8>)],
     resource_dirs: &'a [std::path::PathBuf],
     fonts: HashMap<String, Option<FaceFont>>,
-    /// Text styles drawn with the built-in font because theirs is missing,
-    /// and whether the missing one holds tolerancing symbols.
-    stand_ins: HashMap<String, bool>,
+    /// Text styles drawn with the built-in font because theirs is missing.
+    stand_ins: HashMap<String, StandIn>,
     /// Parsed TrueType fonts, keyed by path. MText layout asks for advances
     /// repeatedly, so parsing the file per call would dominate compile time.
     ttf_fonts: HashMap<std::path::PathBuf, Option<fontdue::Font>>,
@@ -2030,6 +2029,7 @@ impl<'a> Compiler<'a> {
     ) {
         let mut effective_label = self.effective_label(label, style_name);
         self.font_for(style_name);
+        effective_label.width_factor *= self.stand_in_width(style_name);
         if self.has_symbol_font(style_name) {
             let plain = super::text_draw::control_codes(&effective_label.text).0;
             effective_label.text = super::text_draw::symbols(&plain).into();
@@ -2252,12 +2252,14 @@ impl<'a> Compiler<'a> {
         if shape_file {
             None
         } else {
-            let symbols = style.is_some_and(|style| {
-                [&style.font_file, &style.true_type_font]
-                    .into_iter()
-                    .any(|name| super::text_draw::is_symbol_font(name))
+            let names = style.map(|style| [&style.font_file, &style.true_type_font]);
+            let symbols = names.is_some_and(|names| {
+                names.into_iter().any(|name| super::text_draw::is_symbol_font(name))
             });
-            self.stand_ins.insert(style_name.to_string(), symbols);
+            let width = names
+                .and_then(|names| names.into_iter().find(|name| !name.is_empty()))
+                .map_or(1.0, |name| super::text_draw::width_of_font(name));
+            self.stand_ins.insert(style_name.to_string(), StandIn { symbols, width });
             Some(FaceFont::Shape(super::stroke_font::font()))
         }
     }
@@ -2270,7 +2272,13 @@ impl<'a> Compiler<'a> {
 
     /// Whether the missing font of this style holds tolerancing symbols.
     pub(super) fn has_symbol_font(&self, style_name: &str) -> bool {
-        self.stand_ins.get(style_name).copied().unwrap_or(false)
+        self.stand_ins.get(style_name).is_some_and(|font| font.symbols)
+    }
+
+    /// How much wider than its own the built-in font sets text of this style,
+    /// to take the room of the missing font.
+    fn stand_in_width(&self, style_name: &str) -> f64 {
+        self.stand_ins.get(style_name).map_or(1.0, |font| font.width)
     }
 
     fn load_style_font(&self, style: &crate::tables::TextStyle) -> Option<FaceFont> {
@@ -2489,7 +2497,8 @@ impl<'a> Compiler<'a> {
                 }
             })
             .unwrap_or(1.0);
-        let width_factor = entity_width * style_width;
+        self.font_for(&text.style);
+        let width_factor = entity_width * style_width * self.stand_in_width(&text.style);
         let fallback =
             crate::entities::text::estimated_width_in_heights(&text.value) * height * width_factor;
         let Some(face) = self.font_for(&text.style) else {
@@ -6016,6 +6025,14 @@ mod tests {
         let _ = std::fs::remove_file(root.join("mini.shx"));
         let _ = std::fs::remove_dir(root);
     }
+}
+
+/// What the built-in font has to know about the font it stands in for.
+struct StandIn {
+    /// Tolerancing symbols in the place of letters.
+    symbols: bool,
+    /// Width of its letters, as a factor of the built-in ones.
+    width: f64,
 }
 
 /// A linetype mark that draws text or a shape.

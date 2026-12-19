@@ -148,6 +148,8 @@ fn paragraph_text_is_broken_at_its_width() {
 fn a_stacked_tolerance_is_set_over_and_under() {
     let of = |value: &str| bounds(&scene_of(vec![EntityType::MText(Box::new(mtext(value, AttachmentPoint::MiddleLeft)))]));
     let stacked = of("\\A1;5{\\H0.7x;\\S+0.1^-0.2;}");
+    let coded = of("\\A1;5{\\H0.7x;\\S%%p0.1^%%d;}");
+    assert_eq!(coded, of("\\A1;5{\\H0.7x;\\S\u{00B1}0.1^\u{00B0};}"));
     let flat = of("5+0.1-0.2");
     assert!(stacked[3] - stacked[1] > flat[3] - flat[1] + 0.3, "{stacked:?}");
     assert!(stacked[2] < flat[2], "{stacked:?} {flat:?}");
@@ -158,15 +160,35 @@ fn letters_of_a_missing_font_take_the_room_the_text_was_saved_with() {
     let mut doc = CadDocument::new();
     let mut style = TextStyle::new("NOTES");
     style.set_handle(doc.allocate_handle());
-    style.font_file = "not-installed.shx".to_string();
+    style.font_file = "TXT".to_string();
+    style.width_factor = 0.7;
     doc.text_styles.add(style).unwrap();
     let mut saved = mtext("ABCDEFGH", AttachmentPoint::TopLeft);
     saved.style = "NOTES".to_string();
-    saved.extents_width = 12.0;
+    saved.extents_width = 6.5;
     saved.extents_height = 1.0;
     doc.add_entity(EntityType::MText(Box::new(saved))).unwrap();
     let [left, _, right, _] = bounds(&compile(&doc, &CompileOptions::default()));
-    assert!(near(right - left, 12.0, 0.6), "{left}..{right}");
+    assert!(near(right - left, 6.5, 0.3), "{left}..{right}");
+}
+
+#[test]
+fn the_built_in_font_takes_the_room_of_the_font_it_stands_in_for() {
+    let width = |font: &str| {
+        let mut doc = CadDocument::new();
+        let mut style = TextStyle::new("NOTES");
+        style.set_handle(doc.allocate_handle());
+        style.font_file = font.to_string();
+        doc.text_styles.add(style).unwrap();
+        let mut text = text("ABCDEFGH");
+        text.style = "NOTES".to_string();
+        doc.add_entity(EntityType::Text(text)).unwrap();
+        let [left, _, right, _] = bounds(&compile(&doc, &CompileOptions::default()));
+        right - left
+    };
+    let own = width("no-such-font.shx");
+    assert!(near(width("C:\\fonts\\TXT.SHX") / own, 1.2, 1e-6));
+    assert!(near(width("simplex") / own, 1.4, 1e-6));
 }
 
 #[test]
