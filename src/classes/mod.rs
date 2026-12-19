@@ -146,6 +146,15 @@ pub struct DxfClassCollection {
     name_index: HashMap<String, usize>,
 }
 
+/// The key of a class name in `name_index`.
+fn index_key(name: &str) -> String {
+    if name.is_ascii() {
+        name.to_ascii_uppercase()
+    } else {
+        name.to_uppercase()
+    }
+}
+
 impl DxfClassCollection {
     /// Create an empty class collection
     pub fn new() -> Self {
@@ -158,7 +167,7 @@ impl DxfClassCollection {
     /// Add a class. If a class with the same DXF name already exists,
     /// only its instance count is updated (matching the reference behavior).
     pub fn add_or_update(&mut self, mut class: DxfClass) {
-        let key = class.dxf_name.to_uppercase();
+        let key = index_key(&class.dxf_name);
         if let Some(&idx) = self.name_index.get(&key) {
             self.entries[idx].instance_count = class.instance_count;
         } else {
@@ -193,7 +202,7 @@ impl DxfClassCollection {
     /// shifts every later class's effective number, and makes those objects
     /// resolve to the wrong class. The DWG reader must preserve every entry.
     pub fn push_preserving(&mut self, class: DxfClass) {
-        let key = class.dxf_name.to_uppercase();
+        let key = index_key(&class.dxf_name);
         let idx = self.entries.len();
         // Last writer wins for name lookup; positional `entries` keeps all.
         self.name_index.insert(key, idx);
@@ -202,19 +211,19 @@ impl DxfClassCollection {
 
     /// Get a class by its DXF name (case-insensitive)
     pub fn get_by_name(&self, dxf_name: &str) -> Option<&DxfClass> {
-        let key = dxf_name.to_uppercase();
+        let key = index_key(dxf_name);
         self.name_index.get(&key).map(|&idx| &self.entries[idx])
     }
 
     /// The class registered under `dxf_name`, to change its flags.
     pub fn get_mut_by_name(&mut self, dxf_name: &str) -> Option<&mut DxfClass> {
-        let index = *self.name_index.get(&dxf_name.to_uppercase())?;
+        let index = *self.name_index.get(&index_key(dxf_name))?;
         self.entries.get_mut(index)
     }
 
     /// Check if a class with the given DXF name exists
     pub fn contains(&self, dxf_name: &str) -> bool {
-        self.name_index.contains_key(&dxf_name.to_uppercase())
+        self.name_index.contains_key(&index_key(dxf_name))
     }
 
     /// Number of class definitions
