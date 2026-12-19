@@ -115,7 +115,7 @@ pub trait TableEntry {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Table<T: TableEntry> {
     /// Entries stored by name (case-insensitive)
-    entries: IndexMap<String, T>,
+    entries: IndexMap<String, T, foldhash::fast::RandomState>,
     /// Table handle
     handle: Handle,
 }
@@ -124,7 +124,7 @@ impl<T: TableEntry> Table<T> {
     /// Create a new empty table
     pub fn new() -> Self {
         Table {
-            entries: IndexMap::new(),
+            entries: IndexMap::default(),
             handle: Handle::NULL,
         }
     }
@@ -132,7 +132,7 @@ impl<T: TableEntry> Table<T> {
     /// Create a table with a specific handle
     pub fn with_handle(handle: Handle) -> Self {
         Table {
-            entries: IndexMap::new(),
+            entries: IndexMap::default(),
             handle,
         }
     }
