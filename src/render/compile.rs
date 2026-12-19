@@ -59,6 +59,7 @@ pub(crate) fn compile(doc: &CadDocument, options: &CompileOptions) -> Scene {
         font_files: &options.font_files,
         resource_dirs: &options.resource_dirs,
         fonts: HashMap::new(),
+        stand_ins: HashMap::new(),
         ttf_fonts: HashMap::new(),
         sheet,
         pattern_scale: 1.0,
@@ -248,8 +249,8 @@ fn blank_scene(
     }
 }
 
-struct Compiler<'a> {
-    doc: &'a CadDocument,
+pub(super) struct Compiler<'a> {
+    pub(super) doc: &'a CadDocument,
     scene: Scene,
     /// Current visual style. Mirrors `scene.visual_style` so emitters can read
     /// it without cloning the resolved style for every primitive.
@@ -259,6 +260,9 @@ struct Compiler<'a> {
     font_files: &'a [(String, Vec<u8>)],
     resource_dirs: &'a [std::path::PathBuf],
     fonts: HashMap<String, Option<FaceFont>>,
+    /// Text styles drawn with the built-in font because theirs is missing,
+    /// and whether the missing one holds tolerancing symbols.
+    stand_ins: HashMap<String, bool>,
     /// Parsed TrueType fonts, keyed by path. MText layout asks for advances
     /// repeatedly, so parsing the file per call would dominate compile time.
     ttf_fonts: HashMap<std::path::PathBuf, Option<fontdue::Font>>,
@@ -970,7 +974,7 @@ impl<'a> Compiler<'a> {
         points.iter().map(|point| transform.apply(*point)).collect()
     }
 
-    fn draw_inner(
+    pub(super) fn draw_inner(
         &mut self,
         entity: &EntityType,
         frame: &Frame,
@@ -1288,10 +1292,13 @@ impl<'a> Compiler<'a> {
             }
             EntityType::Text(text) => self.draw_label(
                 &super::text_draw::GlyphLabel {
-                    text: &text.value,
+                    text: (&text.value).into(),
                     shape_number: None,
-                    insertion: text.insertion_point,
-                    alignment: text.alignment_point.unwrap_or(text.insertion_point),
+                    insertion: in_plane(text.normal, text.insertion_point),
+                    alignment: in_plane(
+                        text.normal,
+                        text.alignment_point.unwrap_or(text.insertion_point),
+                    ),
                     use_alignment: text.horizontal_alignment
                         != crate::entities::TextHorizontalAlignment::Left
                         || text.vertical_alignment
@@ -1322,10 +1329,10 @@ impl<'a> Compiler<'a> {
                         // The default value is shown on an inserted ATTRIB,
                         // while AutoCAD displays the tag while editing the
                         // block definition itself.
-                        text: &attribute.tag,
+                        text: (&attribute.tag).into(),
                         shape_number: None,
-                        insertion: attribute.insertion_point,
-                        alignment: attribute.alignment_point,
+                        insertion: in_plane(attribute.normal, attribute.insertion_point),
+                        alignment: in_plane(attribute.normal, attribute.alignment_point),
                         use_alignment: attribute.horizontal_alignment as u8 != 0
                             || attribute.vertical_alignment as u8 != 0,
                         height: attribute.height,
@@ -1349,21 +1356,18 @@ impl<'a> Compiler<'a> {
                 if attribute.flags.invisible {
                     return;
                 }
-                let text = if attribute.is_multiline {
-                    attribute
-                        .embedded_mtext
-                        .as_ref()
-                        .map(|mtext| mtext.value.as_str())
-                        .unwrap_or(attribute.value.as_str())
-                } else {
-                    attribute.value.as_str()
-                };
+                if attribute.is_multiline {
+                    if let Some(mtext) = Self::attribute_mtext(attribute) {
+                        let mtext = EntityType::MText(Box::new(mtext));
+                        return self.draw_inner(&mtext, frame, transform, path);
+                    }
+                }
                 self.draw_label(
                     &super::text_draw::GlyphLabel {
-                        text,
+                        text: (&attribute.value).into(),
                         shape_number: None,
-                        insertion: attribute.insertion_point,
-                        alignment: attribute.alignment_point,
+                        insertion: in_plane(attribute.normal, attribute.insertion_point),
+                        alignment: in_plane(attribute.normal, attribute.alignment_point),
                         use_alignment: attribute.horizontal_alignment as u8 != 0
                             || attribute.vertical_alignment as u8 != 0,
                         height: attribute.height,
@@ -1385,7 +1389,7 @@ impl<'a> Compiler<'a> {
             }
             EntityType::Shape(shape) => self.draw_label(
                 &super::text_draw::GlyphLabel {
-                    text: &shape.shape_name,
+                    text: (&shape.shape_name).into(),
                     shape_number: Some(shape.shape_number as u16),
                     insertion: shape.insertion_point,
                     alignment: shape.insertion_point,
@@ -1847,7 +1851,7 @@ impl<'a> Compiler<'a> {
             let anchor = vertex.point + vertex.label_offset;
             self.draw_label(
                 &super::text_draw::GlyphLabel {
-                    text: &vertex.label,
+                    text: (&vertex.label).into(),
                     shape_number: None,
                     insertion: anchor,
                     alignment: anchor,
@@ -2024,7 +2028,12 @@ impl<'a> Compiler<'a> {
         glyph_transform: &Transform,
         source: EntityRef,
     ) {
-        let effective_label = self.effective_label(label, style_name);
+        let mut effective_label = self.effective_label(label, style_name);
+        self.font_for(style_name);
+        if self.has_symbol_font(style_name) {
+            let plain = super::text_draw::control_codes(&effective_label.text).0;
+            effective_label.text = super::text_draw::symbols(&plain).into();
+        }
         let label = &effective_label;
         if self.doc.header.quick_text_mode {
             let points = world(anchor_transform, super::text_draw::quick_box(label));
@@ -2119,7 +2128,7 @@ impl<'a> Compiler<'a> {
     ) -> super::text_draw::GlyphLabel<'t> {
         let Some(style) = self.doc.text_styles.get(style_name) else {
             return super::text_draw::GlyphLabel {
-                text: label.text,
+                text: label.text.clone(),
                 shape_number: label.shape_number,
                 insertion: label.insertion,
                 alignment: label.alignment,
@@ -2146,7 +2155,7 @@ impl<'a> Compiler<'a> {
             style.width_factor
         };
         super::text_draw::GlyphLabel {
-            text: label.text,
+            text: label.text.clone(),
             shape_number: label.shape_number,
             insertion: label.insertion,
             alignment: label.alignment,
@@ -2243,8 +2252,25 @@ impl<'a> Compiler<'a> {
         if shape_file {
             None
         } else {
+            let symbols = style.is_some_and(|style| {
+                [&style.font_file, &style.true_type_font]
+                    .into_iter()
+                    .any(|name| super::text_draw::is_symbol_font(name))
+            });
+            self.stand_ins.insert(style_name.to_string(), symbols);
             Some(FaceFont::Shape(super::stroke_font::font()))
         }
+    }
+
+    /// Whether the built-in font stands in for the one of this style.
+    pub(super) fn is_stand_in(&mut self, style_name: &str) -> bool {
+        self.font_for(style_name);
+        self.stand_ins.contains_key(style_name)
+    }
+
+    /// Whether the missing font of this style holds tolerancing symbols.
+    pub(super) fn has_symbol_font(&self, style_name: &str) -> bool {
+        self.stand_ins.get(style_name).copied().unwrap_or(false)
     }
 
     fn load_style_font(&self, style: &crate::tables::TextStyle) -> Option<FaceFont> {
@@ -2363,10 +2389,12 @@ impl<'a> Compiler<'a> {
                     dimension, style,
                 )
             }
+            EntityType::MText(mtext) => self.mtext_parts(mtext),
+            EntityType::Leader(leader) => self.leader_parts(leader),
+            EntityType::Tolerance(tolerance) => self.tolerance_parts(tolerance),
             _ => entity.explode(),
         };
         if let EntityType::MText(mtext) = entity {
-            self.layout_mtext_parts(mtext, &mut parts);
             if parts.is_empty() && mtext_is_blank(mtext) {
                 // Nothing to draw, in AutoCAD either: no box in its place.
                 self.scene.skipped.push(SkippedEntity {
@@ -2439,45 +2467,7 @@ impl<'a> Compiler<'a> {
         true
     }
 
-    fn layout_mtext_parts(&mut self, mtext: &crate::entities::MText, parts: &mut [EntityType]) {
-        let normal = if mtext.normal.length_squared() > 1e-20 {
-            mtext.normal.normalize()
-        } else {
-            Vector3::UNIT_Z
-        };
-        let fallback = Vector3::new(mtext.rotation.cos(), mtext.rotation.sin(), 0.0);
-        let raw_x = mtext.dwg_x_direction.unwrap_or(fallback);
-        let projected = raw_x - normal * raw_x.dot(&normal);
-        let x_axis = if projected.length_squared() > 1e-20 {
-            projected.normalize()
-        } else {
-            (Matrix3::arbitrary_axis(normal) * Vector3::UNIT_X).normalize()
-        };
-        let y_axis = normal.cross(&x_axis).normalize();
-
-        let mut row_y: Option<f64> = None;
-        let mut row_start = Vector3::ZERO;
-        let mut advance = 0.0;
-        for part in parts {
-            let EntityType::Text(text) = part else {
-                continue;
-            };
-            let relative = text.insertion_point - mtext.insertion_point;
-            let y = relative.dot(&y_axis);
-            if row_y.is_none_or(|previous| (previous - y).abs() > 1e-7) {
-                row_y = Some(y);
-                row_start = text.insertion_point;
-                advance = 0.0;
-            }
-            text.insertion_point = row_start + x_axis * advance;
-            if text.alignment_point.is_some() {
-                text.alignment_point = Some(text.insertion_point);
-            }
-            advance += self.text_advance(text);
-        }
-    }
-
-    fn text_advance(&mut self, text: &Text) -> f64 {
+    pub(super) fn text_advance(&mut self, text: &Text) -> f64 {
         let height = text.height.abs();
         if height <= 1e-12 {
             return 0.0;
@@ -2507,13 +2497,7 @@ impl<'a> Compiler<'a> {
         };
         match face {
             FaceFont::Shape(font) => {
-                text.value
-                    .chars()
-                    .map(|ch| font.glyph_for_char(ch).1)
-                    .sum::<f64>()
-                    * height
-                    / font.above()
-                    * width_factor
+                super::text_draw::advance_in_heights(font, &text.value) * height * width_factor
             }
             FaceFont::TrueType(font) => {
                 let font = font.clone();
@@ -2567,7 +2551,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// `points` are kept by the stroke when they are handed over.
-    fn emit_dedicated<'p>(
+    pub(super) fn emit_dedicated<'p>(
         &mut self,
         points: impl Into<Cow<'p, [Vector3]>>,
         entity: &EntityType,
@@ -2723,7 +2707,7 @@ impl<'a> Compiler<'a> {
         };
         self.draw_label_with_transforms(
             &super::text_draw::GlyphLabel {
-                text: &text,
+                text: (&text).into(),
                 shape_number: mark.shape_number,
                 insertion: anchor,
                 alignment: anchor,
@@ -2872,7 +2856,7 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    fn emit_fill(
+    pub(super) fn emit_fill(
         &mut self,
         triangles: &[Vector3],
         entity: &EntityType,
@@ -3478,6 +3462,18 @@ impl<'a> Compiler<'a> {
         source: EntityRef,
     ) {
         let kind = kind_of(entity).to_string();
+        match self.draw_cached_records(entity, frame, transform, &source) {
+            Some(true) => return,
+            Some(false) => {
+                self.scene.skipped.push(SkippedEntity {
+                    kind,
+                    reason: "proxy graphics had no supported records".to_string(),
+                    source,
+                });
+                return;
+            }
+            None => {}
+        }
         let Some(graphics) = entity.common().proxy_graphics() else {
             self.scene.skipped.push(SkippedEntity {
                 kind,
@@ -3795,7 +3791,7 @@ impl<'a> Compiler<'a> {
                 crate::entities::ProxyGraphicRecord::UnicodeText(text) => {
                     self.draw_label(
                         &super::text_draw::GlyphLabel {
-                            text: &text.text,
+                            text: (&text.text).into(),
                             shape_number: None,
                             insertion: text.position,
                             alignment: text.position,
@@ -4269,7 +4265,7 @@ impl<'a> Compiler<'a> {
             let text = ch.to_string();
             self.draw_label(
                 &super::text_draw::GlyphLabel {
-                    text: &text,
+                    text: (&text).into(),
                     shape_number: None,
                     insertion: anchor.position,
                     alignment: anchor.position,
@@ -4308,7 +4304,7 @@ impl<'a> Compiler<'a> {
         };
         self.draw_label(
             &super::text_draw::GlyphLabel {
-                text: &data.text,
+                text: (&data.text).into(),
                 shape_number: None,
                 insertion: data.position,
                 alignment: data.position,
@@ -5932,7 +5928,7 @@ fn underlay_point(
             )
 }
 
-fn world(transform: &Transform, points: Vec<Vector3>) -> Vec<Vector3> {
+pub(super) fn world(transform: &Transform, points: Vec<Vector3>) -> Vec<Vector3> {
     points
         .into_iter()
         .map(|point| transform.apply(point))
@@ -7000,6 +6996,15 @@ pub(crate) fn kind_of(entity: &EntityType) -> &'static str {
 /// Kinds whose only picture is still an extents box. Phase 8 leaves this empty.
 pub const FALLBACK_KINDS: &[&str] = &[];
 
+/// A point kept in the plane of `normal`, in space.
+fn in_plane(normal: Vector3, point: Vector3) -> Vector3 {
+    if normal == Vector3::UNIT_Z {
+        point
+    } else {
+        Matrix3::arbitrary_axis(normal) * point
+    }
+}
+
 /// `true` when the MTEXT holds no visible character once its formatting
 /// codes are removed.
 fn mtext_is_blank(mtext: &crate::entities::MText) -> bool {
@@ -7019,7 +7024,7 @@ fn mtext_is_blank(mtext: &crate::entities::MText) -> bool {
 /// instead of dropping the text.
 pub fn glyph_run_strokes(run: &super::scene::GlyphRun) -> Vec<Stroke> {
     let label = super::text_draw::GlyphLabel {
-        text: &run.text,
+        text: (&run.text).into(),
         shape_number: None,
         insertion: Vector3::ZERO,
         alignment: Vector3::ZERO,

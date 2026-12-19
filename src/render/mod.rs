@@ -18,6 +18,7 @@
 
 #![doc = include_str!("stroke_advances.md")]
 
+mod annotation;
 mod bitmap;
 mod clip;
 mod compile;
@@ -28,6 +29,7 @@ mod external;
 mod gpu;
 mod hatch_fill;
 mod metafile;
+mod mtext_layout;
 mod pdf_page;
 mod scene;
 mod sheet;
@@ -445,5 +447,7 @@ pub fn compile(doc: &CadDocument, options: &CompileOptions) -> Scene {
     compile::compile(doc, options)
 }
 
+#[cfg(test)]
+mod annotation_tests;
 #[cfg(test)]
 mod tests;
