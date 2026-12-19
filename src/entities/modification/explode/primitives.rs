@@ -228,6 +228,41 @@ pub(super) fn explode_face3d(face: &Face3D) -> Vec<EntityType> {
     result
 }
 
+/// One knot span of a cubic B-spline as a polynomial over `0..=1`.
+struct CubicSpan([Vector3; 4]);
+
+impl CubicSpan {
+    /// The span `u0..u1` from its four control points and the six knots
+    /// around it (`u0` and `u1` are the two in the middle).
+    fn new(control: &[Vector3], knots: &[f64], u0: f64, u1: f64) -> Self {
+        // The Bézier points of the span are the blossom of the curve at
+        // (u0, u0, u0), (u0, u0, u1), (u0, u1, u1) and (u1, u1, u1).
+        let mix = |a: Vector3, b: Vector3, from: f64, to: f64, u: f64| {
+            let width = to - from;
+            let t = if width.abs() < 1e-15 { 0.0 } else { (u - from) / width };
+            a + (b - a) * t
+        };
+        let blossom = |u: [f64; 3]| {
+            let a = mix(control[0], control[1], knots[0], knots[3], u[0]);
+            let b = mix(control[1], control[2], knots[1], knots[4], u[0]);
+            let c = mix(control[2], control[3], knots[2], knots[5], u[0]);
+            let a = mix(a, b, knots[1], knots[3], u[1]);
+            let b = mix(b, c, knots[2], knots[4], u[1]);
+            mix(a, b, knots[2], knots[3], u[2])
+        };
+        let b0 = blossom([u0, u0, u0]);
+        let b1 = blossom([u0, u0, u1]) - b0;
+        let b2 = blossom([u0, u1, u1]) - b0;
+        let b3 = blossom([u1, u1, u1]) - b0;
+        Self([b0, b1 * 3.0, (b2 - b1 * 2.0) * 3.0, b3 + (b1 - b2) * 3.0])
+    }
+
+    fn at(&self, t: f64) -> Vector3 {
+        let [c0, c1, c2, c3] = self.0;
+        c0 + (c1 + (c2 + c3 * t) * t) * t
+    }
+}
+
 /// Points on a NURBS curve (de Boor, rational when `weights` is given).
 ///
 /// `segments` is the number of samples per non-empty knot span. Knot vectors
@@ -304,6 +339,11 @@ pub(crate) fn nurbs_points(
         Vector3::new(d[p][0] / w, d[p][1] / w, d[p][2] / w)
     };
     let segments = segments.max(1);
+    // Between the knots a cubic without weights is one polynomial per span,
+    // which is far cheaper to follow than the scheme above. The points on the
+    // knots still come from that scheme, so spans meet and curves close as
+    // exactly as they did.
+    let polynomial = p == 3 && !rational;
     let mut points = Vec::with_capacity((n - p) * segments + 1);
     for k in p..n {
         let (u0, u1) = (knots[k], knots[k + 1]);
@@ -311,6 +351,15 @@ pub(crate) fn nurbs_points(
             continue;
         }
         let first = if points.is_empty() { 0 } else { 1 };
+        if polynomial && segments >= 4 {
+            let cubic = CubicSpan::new(&control_points[k - 3..=k], &knots[k - 2..=k + 3], u0, u1);
+            if first == 0 {
+                points.push(eval(u0, k));
+            }
+            points.extend((1..segments).map(|s| cubic.at(s as f64 / segments as f64)));
+            points.push(eval(u1, k));
+            continue;
+        }
         for s in first..=segments {
             let u = u0 + (u1 - u0) * s as f64 / segments as f64;
             points.push(eval(u, k));
