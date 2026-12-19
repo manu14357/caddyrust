@@ -127,24 +127,21 @@ pub struct Ole2Frame {
 /// Keeping the source bytes makes an unedited (or only moved/resized) frame round-trip
 /// verbatim. Never part of entity equality.
 #[derive(Clone, Default)]
-pub struct OleSourceStorage(Option<(u64, std::sync::Arc<Vec<u8>>, Option<u32>)>);
+pub struct OleSourceStorage(Option<(std::sync::Arc<Vec<u8>>, Option<u32>)>);
 
 impl OleSourceStorage {
-    fn digest(bytes: &[u8]) -> u64 {
-        use std::hash::{Hash, Hasher};
-        // Fixed-key SipHash: stable within a process, which is all the comparison needs.
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        bytes.hash(&mut hasher);
-        hasher.finish()
-    }
-
-    /// Source bytes and the frame header's size as read, if `encoded` still
-    /// matches what they decoded to.
-    fn matching(&self, encoded: &[u8]) -> Option<(&[u8], Option<u32>)> {
+    /// Source bytes and the frame header's size as read, if `storage` is
+    /// still what they decode to.
+    fn matching(
+        &self,
+        storage: &crate::compound_file::StructuredStoragePayload,
+    ) -> Option<(&[u8], Option<u32>)> {
         self.0
             .as_ref()
-            .filter(|(digest, _, _)| *digest == Self::digest(encoded))
-            .map(|(_, raw, size)| (raw.as_slice(), *size))
+            .filter(|(raw, _)| {
+                crate::compound_file::StructuredStoragePayload::decode(raw) == *storage
+            })
+            .map(|(raw, size)| (raw.as_slice(), *size))
     }
 }
 
@@ -157,7 +154,7 @@ impl PartialEq for OleSourceStorage {
 impl std::fmt::Debug for OleSourceStorage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.0 {
-            Some((_, raw, _)) => write!(f, "OleSourceStorage({} bytes)", raw.len()),
+            Some((raw, _)) => write!(f, "OleSourceStorage({} bytes)", raw.len()),
             None => f.write_str("OleSourceStorage(None)"),
         }
     }
@@ -194,7 +191,6 @@ impl Ole2Frame {
         self.source_storage = OleSourceStorage::default();
         // The envelope's length does not depend on its field values.
         if let Some(raw) = data.get(self.encoded_envelope(0).len()..) {
-            let digest = OleSourceStorage::digest(&self.storage.encode());
             let size = match self.envelope {
                 OleFrameEnvelope::Geometry { .. } => Some(u32::from_le_bytes(
                     data[FRAME_HEADER_LEN - 4..FRAME_HEADER_LEN].try_into().unwrap(),
@@ -202,7 +198,7 @@ impl Ole2Frame {
                 _ => None,
             };
             self.source_storage =
-                OleSourceStorage(Some((digest, std::sync::Arc::new(raw.to_vec()), size)));
+                OleSourceStorage(Some((std::sync::Arc::new(raw.to_vec()), size)));
         }
         (upper_left, lower_right)
     }
@@ -259,11 +255,14 @@ impl Ole2Frame {
     }
 
     pub fn encoded_payload(&self) -> Vec<u8> {
-        let encoded = self.storage.encode();
-        let (storage, size) = self
-            .source_storage
-            .matching(&encoded)
-            .unwrap_or((&encoded, None));
+        let encoded;
+        let (storage, size) = match self.source_storage.matching(&self.storage) {
+            Some(source) => source,
+            None => {
+                encoded = self.storage.encode();
+                (encoded.as_slice(), None)
+            }
+        };
         let mut output = self.encoded_envelope(size.unwrap_or(storage.len() as u32));
         output.extend_from_slice(storage);
         output
@@ -274,10 +273,7 @@ impl Ole2Frame {
     /// reject such a rebuilt object, so callers can warn before saving.
     pub fn rewrites_source_storage(&self) -> bool {
         self.source_storage.0.is_some()
-            && self
-                .source_storage
-                .matching(&self.storage.encode())
-                .is_none()
+            && self.source_storage.matching(&self.storage).is_none()
     }
 
     /// The DWG wrapper in front of the compound file, with `size` in its size field.
