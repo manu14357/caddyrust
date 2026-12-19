@@ -1539,6 +1539,38 @@ pub struct SectionReader<'a> {
     leader_diagnostics: Vec<crate::ReadDiagnostic>,
 }
 
+/// Whether an object can change what is drawn: the display compiler, or a step
+/// that completes entities after reading, looks it up.
+fn is_drawn_object(name: &str) -> bool {
+    matches!(
+        name,
+        "DICTIONARY"
+            | "ACDBDICTIONARYWDFLT"
+            | "DICTIONARYVAR"
+            | "XRECORD"
+            | "LAYOUT"
+            | "SORTENTSTABLE"
+            | "SPATIAL_FILTER"
+            | "SPATIALFILTER"
+            | "IMAGEDEF"
+            | "PDFDEFINITION"
+            | "DWFDEFINITION"
+            | "DGNDEFINITION"
+            | "WIPEOUTVARIABLES"
+            | "MLINESTYLE"
+            | "TABLESTYLE"
+            | "TABLECONTENT"
+            | "TABLEGEOMETRY"
+            | "VISUALSTYLE"
+            | "DBCOLOR"
+            | "SCALE"
+            | "NAVISWORKSMODELDEF"
+            | "COORDINATION_MODEL_DEFINITION"
+            | "ACDBSECTIONVIEWSTYLE"
+            | "SECTIONVIEWSTYLE"
+    ) || crate::classes::arch::is_architecture_name(name)
+}
+
 /// A record-level error recovered by a section reader.
 #[derive(Debug, Clone)]
 pub struct SectionRecoveryError {
@@ -6876,7 +6908,9 @@ impl<'a> SectionReader<'a> {
     }
 
     /// Read the OBJECTS section
-    pub fn read_objects(&mut self, document: &mut CadDocument) -> Result<()> {
+    ///
+    /// `for_display` skips the objects that do not change what is drawn.
+    pub fn read_objects(&mut self, document: &mut CadDocument, for_display: bool) -> Result<()> {
         // Clear default objects created by initialize_defaults() before
         // reading the file's own objects.  The file supplies its own
         // complete set of dictionaries, layouts, etc.  Keeping defaults
@@ -6887,6 +6921,11 @@ impl<'a> SectionReader<'a> {
         while let Some(pair) = self.read_section_pair()? {
             if pair.code == 0 && pair.value_string == "ENDSEC" {
                 break;
+            }
+
+            if pair.code == 0 && for_display && !is_drawn_object(&pair.value_string) {
+                self.reader.skip_record()?;
+                continue;
             }
 
             if pair.code == 0 {

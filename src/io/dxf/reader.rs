@@ -39,6 +39,25 @@ pub struct DxfReaderConfiguration {
     ///
     /// Only applies to DXF versions prior to AC1021 (ACAD 2007).
     pub default_encoding: Option<String>,
+
+    /// When `true`, objects that do not change what is drawn (materials, plot
+    /// settings, fields, groups, proxies, ...) and the preview image are
+    /// skipped. The document is then for display only: what was skipped is
+    /// missing from a drawing written from it.
+    ///
+    /// Default: `false`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub for_display: bool,
+}
+
+impl DxfReaderConfiguration {
+    /// Read only what a viewer draws, see [`Self::for_display`].
+    pub fn display() -> Self {
+        Self {
+            for_display: true,
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for DxfReaderConfiguration {
@@ -46,6 +65,7 @@ impl Default for DxfReaderConfiguration {
         Self {
             failsafe: false,
             default_encoding: None,
+            for_display: false,
         }
     }
 }
@@ -336,7 +356,9 @@ impl DxfReader {
                                 &mut diagnostics,
                             ),
                             "ACDSDATA" => self.read_acdsdata_section(&mut document),
-                            "THUMBNAILIMAGE" => self.read_thumbnail_section(&mut document),
+                            "THUMBNAILIMAGE" if !self.config.for_display => {
+                                self.read_thumbnail_section(&mut document)
+                            }
                             _ => {
                                 // Skip unknown section
                                 self.skip_section()
@@ -540,7 +562,7 @@ impl DxfReader {
     ) -> Result<()> {
         let mut section_reader =
             SectionReader::new(&mut self.reader).with_failsafe(self.config.failsafe);
-        let result = section_reader.read_objects(document);
+        let result = section_reader.read_objects(document, self.config.for_display);
         *decoded_records = decoded_records.saturating_add(section_reader.decoded_records());
         Self::collect_section_recovery(
             &mut section_reader,
@@ -716,12 +738,13 @@ impl DxfReader {
 
     /// Skip the current section
     fn skip_section(&mut self) -> Result<()> {
-        while let Some(pair) = self.reader.read_pair()? {
-            if pair.code == 0 && pair.value_string == "ENDSEC" {
-                break;
+        loop {
+            self.reader.skip_record()?;
+            match self.reader.read_pair()? {
+                Some(pair) if pair.value_string != "ENDSEC" => {}
+                _ => return Ok(()),
             }
         }
-        Ok(())
     }
 }
 
