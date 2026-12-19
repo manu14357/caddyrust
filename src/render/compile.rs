@@ -68,6 +68,7 @@ pub(crate) fn compile(doc: &CadDocument, options: &CompileOptions) -> Scene {
         include_hidden_layers: options.include_hidden_layers,
         linetypes: options.linetypes,
         curve_samples: options.curve_samples || !options.curves,
+        pictures: options.pictures,
         curves: options.curves,
         active_transform: Transform::identity(),
         budget: options.max_vertices.map(VertexBudget::new),
@@ -302,6 +303,8 @@ struct Compiler<'a> {
     linetypes: Option<bool>,
     /// [`CompileOptions::curve_samples`](super::CompileOptions::curve_samples).
     curve_samples: bool,
+    /// [`CompileOptions::pictures`](super::CompileOptions::pictures).
+    pictures: bool,
     /// [`CompileOptions::curves`](super::CompileOptions::curves).
     curves: bool,
     /// Handle of the viewport whose model view is being drawn.
@@ -3962,6 +3965,10 @@ impl<'a> Compiler<'a> {
             return;
         }
         self.draw_image_frame(image.corners(), entity, frame, transform, source.clone());
+        if !self.pictures {
+            self.skip_picture("RasterImage", source);
+            return;
+        }
         let path = self.image_file_path(image);
         let Some(bytes) = self.read_resource(&path) else {
             self.scene.skipped.push(SkippedEntity {
@@ -4018,6 +4025,12 @@ impl<'a> Compiler<'a> {
             return;
         };
         match presentation {
+            crate::entities::OlePresentation::Raster(_)
+            | crate::entities::OlePresentation::Dib(_)
+                if !self.pictures =>
+            {
+                self.skip_picture("Ole2Frame", source);
+            }
             crate::entities::OlePresentation::Raster(bytes)
             | crate::entities::OlePresentation::Dib(bytes) => match super::bitmap::decode(&bytes) {
                 Ok(decoded) => {
@@ -4394,6 +4407,14 @@ impl<'a> Compiler<'a> {
         let mut points = corners.to_vec();
         points.push(corners[0]);
         self.emit_dedicated(&world(transform, points), entity, frame, source);
+    }
+
+    fn skip_picture(&mut self, kind: &str, source: EntityRef) {
+        self.scene.skipped.push(SkippedEntity {
+            kind: kind.to_string(),
+            reason: "pictures are left out".to_string(),
+            source,
+        });
     }
 
     fn push_raster(

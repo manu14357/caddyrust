@@ -32,10 +32,18 @@ pub fn caddyrust_shp() -> &'static str {
     TEXT.get_or_init(encode_shp)
 }
 
+/// Whether the built-in stroke font has a glyph for `ch`.
+pub fn stroke_font_has(ch: char) -> bool {
+    u16::try_from(u32::from(ch)).is_ok_and(|number| number != 0 && builtin().contains_number(number))
+}
+
 pub(crate) fn font() -> ShapeFont {
+    builtin().clone()
+}
+
+fn builtin() -> &'static ShapeFont {
     static FONT: OnceLock<ShapeFont> = OnceLock::new();
     FONT.get_or_init(|| parse_shx(caddyrust_shx()).expect("caddyrust stroke font"))
-        .clone()
 }
 
 #[derive(Clone)]
@@ -1674,6 +1682,23 @@ fn format_codes(codes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stroke_font_has_the_characters_of_its_shp_source() {
+        let listed: std::collections::HashSet<char> = caddyrust_shp()
+            .lines()
+            .filter_map(|line| line.strip_prefix('*')?.split(',').next()?.trim().parse().ok())
+            .filter(|&code: &u32| code != 0)
+            .filter_map(char::from_u32)
+            .collect();
+        assert!(listed.len() > 200);
+        for code in 0..0x1_2000 {
+            let Some(ch) = char::from_u32(code) else {
+                continue;
+            };
+            assert_eq!(stroke_font_has(ch), listed.contains(&ch), "U+{code:04X}");
+        }
+    }
 
     #[test]
     fn builtin_font_covers_text_and_keeps_its_box() {

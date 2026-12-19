@@ -62,7 +62,7 @@ pub use scene::{
     Curve, CurvedSurface, DrawPath, EntityRef, FallbackEntry, Fill, GlyphRun, Picture, Scene, SkippedEntity, Stroke,
     StrokePattern, Style,
 };
-pub use stroke_font::{caddyrust_shp, caddyrust_shx};
+pub use stroke_font::{caddyrust_shp, caddyrust_shx, stroke_font_has};
 pub use visual_style::{
     EdgeMode, FaceColorMode, FaceShading, LightingModel, ResolvedVisualStyle, StandardVisualStyle,
     VisualStyleRequest,
@@ -195,6 +195,13 @@ pub struct CompileOptions {
     /// chord samples (whatever [`Self::curve_samples`] says), the curves are
     /// never built, and a viewport clips the polylines, which is much faster.
     pub curves: bool,
+    /// Decode raster images and embedded bitmaps into [`Scene::pictures`].
+    ///
+    /// `true` is the default. A renderer that draws no pictures can ask for
+    /// `false`: their frames are still drawn, and each one is reported in
+    /// [`Scene::skipped`]. Embedded metafiles are vector drawings, not
+    /// pictures, and are drawn either way.
+    pub pictures: bool,
     /// Cut the dashes into strokes (the default), or keep each patterned
     /// curve whole with a description of its pattern ([`LinetypeMode`]).
     pub linetype_mode: LinetypeMode,
@@ -220,6 +227,7 @@ impl Default for CompileOptions {
             linetypes: None,
             curve_samples: true,
             curves: true,
+            pictures: true,
             linetype_mode: LinetypeMode::Cut,
         }
     }
