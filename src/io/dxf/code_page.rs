@@ -101,6 +101,15 @@ impl LegacyEncoding {
         !unmappable && self.decode(&bytes).0 == text
     }
 
+    /// Whether every ASCII byte stands for itself.
+    pub(crate) fn keeps_ascii(self) -> bool {
+        match self {
+            Self::Whatwg(encoding) | Self::WhatwgExact(encoding) => encoding.is_ascii_compatible(),
+            Self::Oem(page) => page != 864, // its percent sign is another one
+            Self::Johab => false,
+        }
+    }
+
     pub fn decode<'a>(self, bytes: &'a [u8]) -> (Cow<'a, str>, Self, bool) {
         match self {
             Self::Whatwg(encoding) | Self::WhatwgExact(encoding) => {
@@ -549,7 +558,7 @@ pub fn decode_legacy_escapes_in(text: &str, encoding: impl Into<LegacyEncoding>)
 }
 
 fn decode_cif(text: &str) -> String {
-    if !text.contains("\\U+") {
+    if !has_escape(text, b'U') {
         return text.to_string();
     }
     let chars: Vec<char> = text.chars().collect();
@@ -605,7 +614,7 @@ fn decode_cif(text: &str) -> String {
 /// Malformed escapes and byte sequences that the selected encoding cannot
 /// decode are left as literal text.
 pub fn decode_mif_escapes(text: &str) -> String {
-    if !text.contains("\\M+") {
+    if !has_escape(text, b'M') {
         return text.to_string();
     }
     let chars: Vec<char> = text.chars().collect();
@@ -642,7 +651,14 @@ pub fn decode_mif_escapes(text: &str) -> String {
 }
 
 pub fn has_legacy_escape(text: &str) -> bool {
-    text.contains("\\U+") || text.contains("\\M+")
+    has_escape(text, b'U') || has_escape(text, b'M')
+}
+
+/// Whether `text` holds a backslash, `kind` and a plus. Asked for every text of
+/// a drawing, nearly all of which have no backslash.
+pub(crate) fn has_escape(text: &str, kind: u8) -> bool {
+    let bytes = text.as_bytes();
+    memchr::memchr_iter(b'\\', bytes).any(|at| bytes[at + 1..].starts_with(&[kind, b'+']))
 }
 
 /// Decode both legacy ACAD escape formats found in pre-Unicode strings.
@@ -653,6 +669,40 @@ pub fn decode_legacy_escapes(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ascii_needs_no_decoding_where_it_stands_for_itself() {
+        let ascii: Vec<u8> = (0x20..0x7F).chain([b'\t']).collect();
+        for index in 0..64 {
+            let encoding = encoding_from_dwg_code_page(index);
+            if encoding.keeps_ascii() {
+                let text = encoding.decode(&ascii).0;
+                assert_eq!(text.as_bytes(), ascii, "{}", encoding.name());
+            }
+        }
+    }
+
+    #[test]
+    fn escapes_are_found_anywhere_in_a_text() {
+        for (text, found) in [
+            ("", false),
+            ("plain", false),
+            ("\\", false),
+            ("\\U", false),
+            ("\\U+", true),
+            ("a\\P\\U+00B0", true),
+            ("\\\\M+1", true),
+            ("\\u+00B0", false),
+            ("U+00B0", false),
+        ] {
+            assert_eq!(has_legacy_escape(text), found, "{text}");
+            assert_eq!(
+                has_legacy_escape(text),
+                text.contains("\\U+") || text.contains("\\M+"),
+                "{text}"
+            );
+        }
+    }
 
     #[test]
     fn test_ansi_1252() {

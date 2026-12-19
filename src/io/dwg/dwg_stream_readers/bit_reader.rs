@@ -1652,7 +1652,7 @@ fn decode_utf16_text(bytes: &[u8]) -> String {
 }
 
 fn decode_mif(text: String) -> String {
-    if text.contains("\\M+") {
+    if crate::io::dxf::code_page::has_escape(&text, b'M') {
         crate::io::dxf::code_page::decode_mif_escapes(&text)
     } else {
         text
