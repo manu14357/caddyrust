@@ -761,12 +761,18 @@ impl DwgObjectReader {
 
     /// Get the list of all handles in the handle map.
     pub fn handles(&self) -> Vec<u64> {
-        self.handle_map.keys().copied().collect()
+        self.handle_map.entries().iter().map(|entry| entry.0).collect()
     }
 
     /// Get the byte offset for a given handle.
     pub fn offset_for(&self, handle: u64) -> Option<i64> {
-        self.handle_map.get(&handle).copied()
+        self.handle_map.get(handle)
+    }
+
+    /// The handles and byte offsets of all records, in ascending order of the
+    /// handles.
+    pub(crate) fn entries(&self) -> &[(u64, i64)] {
+        self.handle_map.entries()
     }
 
     /// Replace the handle map, keeping the object section.

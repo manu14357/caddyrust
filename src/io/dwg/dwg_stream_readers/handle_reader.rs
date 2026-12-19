@@ -34,20 +34,69 @@ use crate::error::{DxfError, Result};
 /// `HashMap<u64, i64>` mapping object handles to their file offsets within
 /// the AcDb:AcDbObjects section.
 pub fn read_handles(data: &[u8]) -> Result<std::collections::HashMap<u64, i64>> {
-    read_handle_map(data).map(|map| map.into_iter().collect())
+    read_handle_map(data).map(|map| map.0.into_iter().collect())
 }
 
-/// Handle → file offset, hashed with foldhash. Every record lookup goes
-/// through this map, which is why it does not use the std hasher; the seed
-/// stays in the map because the map lives in [`DwgObjectReader`], which plugins
-/// may use from another binary (see `CadDocument::entity_index`).
+/// Handle → file offset, in ascending order of the handles.
 ///
-/// [`DwgObjectReader`]: super::object_reader::DwgObjectReader
-pub(crate) type HandleMap = std::collections::HashMap<u64, i64, crate::document::SeededState>;
+/// The section lists its handles in that order, and reading a drawing walks
+/// them in that order, so a sorted list needs neither hashing nor sorting.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct HandleMap(Vec<(u64, i64)>);
+
+impl HandleMap {
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn get(&self, handle: u64) -> Option<i64> {
+        let at = self.0.binary_search_by_key(&handle, |entry| entry.0).ok()?;
+        Some(self.0[at].1)
+    }
+
+    /// The (handle, offset) pairs, in ascending order of the handles.
+    pub(crate) fn entries(&self) -> &[(u64, i64)] {
+        &self.0
+    }
+
+    pub(crate) fn offsets_mut(&mut self) -> impl Iterator<Item = &mut i64> {
+        self.0.iter_mut().map(|entry| &mut entry.1)
+    }
+
+    /// Adds `entries`. The last offset given for a handle counts.
+    pub(crate) fn extend(&mut self, entries: impl IntoIterator<Item = (u64, i64)>) {
+        self.0.extend(entries);
+        if self.0.windows(2).all(|pair| pair[0].0 < pair[1].0) {
+            return;
+        }
+        // Stable, so entries with one handle stay in the order they came in.
+        self.0.sort_by_key(|entry| entry.0);
+        self.0.dedup_by(|later, kept| {
+            let same = later.0 == kept.0;
+            if same {
+                kept.1 = later.1;
+            }
+            same
+        });
+    }
+}
+
+impl FromIterator<(u64, i64)> for HandleMap {
+    fn from_iter<I: IntoIterator<Item = (u64, i64)>>(entries: I) -> Self {
+        let mut map = Self::default();
+        map.extend(entries);
+        map
+    }
+}
 
 /// [`read_handles`] into the map the object reader keeps.
 pub(crate) fn read_handle_map(data: &[u8]) -> Result<HandleMap> {
-    let mut handle_map = HandleMap::default();
+    // An entry takes two bytes or more, and three or four in most drawings.
+    let mut entries: Vec<(u64, i64)> = Vec::with_capacity(data.len() / 3);
     let mut pos: usize = 0;
 
     // Process chunks until we run out of data
@@ -84,7 +133,7 @@ pub(crate) fn read_handle_map(data: &[u8]) -> Result<HandleMap> {
             last_handle = last_handle.wrapping_add(handle_delta);
             last_offset = last_offset.wrapping_add(offset_delta);
 
-            handle_map.insert(last_handle, last_offset);
+            entries.push((last_handle, last_offset));
         }
 
         // Skip CRC (2 bytes big-endian)
@@ -93,7 +142,9 @@ pub(crate) fn read_handle_map(data: &[u8]) -> Result<HandleMap> {
         }
     }
 
-    Ok(handle_map)
+    let mut map = HandleMap(entries);
+    map.extend([]);
+    Ok(map)
 }
 
 /// Read unsigned Modular Char (MC) from byte slice.
@@ -250,7 +301,7 @@ mod tests {
         assert_eq!(public.len(), 2);
         assert_eq!(internal.len(), public.len());
         for (handle, offset) in &public {
-            assert_eq!(internal.get(handle), Some(offset));
+            assert_eq!(internal.get(*handle), Some(*offset));
         }
     }
 
@@ -315,7 +366,14 @@ mod tests {
         pairs.push(0x01);
         pairs.push(0x00);
         let map = read_handle_map(&section(&pairs)).unwrap();
-        assert_eq!(map.get(&u64::MAX), Some(&0));
+        assert_eq!(map.get(u64::MAX), Some(0));
+    }
+
+    #[test]
+    fn a_handle_map_is_sorted_and_keeps_the_last_offset_of_a_handle() {
+        let map: HandleMap = [(8, 1), (5, 2), (8, 3), (5, 4), (9, 5)].into_iter().collect();
+        assert_eq!(map.entries(), [(5, 4), (8, 3), (9, 5)]);
+        assert_eq!((map.get(8), map.get(7)), (Some(3), None));
     }
 
     /// These signatures are public API: downstream code names the std types.

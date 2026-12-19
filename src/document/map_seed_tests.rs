@@ -65,14 +65,15 @@ fn handle_section(keys: &[u64]) -> Vec<u8> {
 }
 
 #[test]
-fn a_crafted_handle_section_does_not_cluster_in_the_handle_map() {
+fn every_handle_of_a_section_of_several_chunks_is_found() {
+    // The map is a sorted list: no keys can be crafted to slow it down.
     let map = read_handle_map(&handle_section(crafted_keys())).unwrap();
-    assert_eq!(map.len(), KEYS);
-    let fullest = fullest_bucket(map.hasher(), map.keys());
-    assert!(
-        fullest < CLUSTERED,
-        "{fullest} of {KEYS} keys in one bucket"
-    );
+    assert!(map
+        .entries()
+        .iter()
+        .map(|entry| entry.0)
+        .eq(crafted_keys().iter().copied()));
+    assert!(crafted_keys().iter().all(|&key| map.get(key).is_some()));
 }
 
 #[test]
@@ -126,20 +127,19 @@ fn crafted_handles_do_not_cluster_in_the_document_maps() {
 }
 
 #[test]
-fn two_handle_maps_do_not_share_a_seed() {
-    let first = read_handle_map(&[]).unwrap();
-    let second = read_handle_map(&[]).unwrap();
-    assert!(crafted_keys()
-        .iter()
-        .any(|key| first.hasher().hash_one(key) != second.hasher().hash_one(key)));
+fn two_document_maps_do_not_share_a_seed() {
+    let first = CadDocument::new().entity_index;
+    let second = CadDocument::new().entity_index;
+    assert!(handles().any(|key| first.hasher().hash_one(key) != second.hasher().hash_one(key)));
 }
 
 #[test]
 fn a_cloned_map_keeps_its_seed_and_finds_its_keys() {
-    let map = read_handle_map(&handle_section(crafted_keys())).unwrap();
+    let mut map = CadDocument::new().entity_index;
+    map.extend(handles().zip(0..));
     let clone = map.clone();
-    for key in crafted_keys() {
+    for key in handles() {
         assert_eq!(clone.hasher().hash_one(key), map.hasher().hash_one(key));
-        assert_eq!(clone.get(key), map.get(key));
+        assert_eq!(clone.get(&key), map.get(&key));
     }
 }

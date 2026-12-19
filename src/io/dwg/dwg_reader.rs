@@ -1604,7 +1604,7 @@ impl<R: Read + Seek> DwgReader<R> {
                                 // section base offset.
                                 if info.objects_base_offset != 0 {
                                     let base = info.objects_base_offset;
-                                    for offset in hm.values_mut() {
+                                    for offset in hm.offsets_mut() {
                                         *offset -= base;
                                     }
                                 }

@@ -224,7 +224,7 @@ fn source_state_diagnostics(document: &CadDocument, diagnostics: &mut Vec<ReadDi
         }
     }
 }
-use crate::io::dwg::parallel::{filter_map_slice, for_each_mut, map_chunks, map_mut, worker_count};
+use crate::io::dwg::parallel::{for_each_mut, map_chunks, map_mut, map_slice, worker_count};
 use crate::io::read::{push_read_diagnostic, ReadDiagnostic, ReadStage};
 use crate::notification::{NotificationCollection, NotificationType};
 use crate::types::Handle;
@@ -1109,11 +1109,10 @@ impl DwgDocumentBuilder {
             .set_handle(document.header.vpent_hdr_control_handle);
         document.vx_table.clear();
         document.vx_control_entries.clear();
-        let mut handles = self.obj_reader.handles();
         // Decode records in handle order. Polyline children are put back into
         // drawing order afterwards: the owned-handle list on R2004+, or the
         // next-entity chain on R13–R2000.
-        handles.sort_unstable();
+        let handles = self.obj_reader.entries();
         let mut skipped_pass1 = 0u32;
         let mut skipped_pass2 = 0u32;
         let mut decoded_pass2 = 0usize;
@@ -1121,6 +1120,7 @@ impl DwgDocumentBuilder {
         let mut leader_diagnostics = Vec::new();
         let mut preserved_diagnostics = Vec::new();
         let total_handles = handles.len();
+        let last_handle = handles.last().map_or(0, |entry| entry.0);
         self.report_progress(55);
 
         // Build class_number → internal type code mapping for non-fixed types.
@@ -1175,36 +1175,32 @@ impl DwgDocumentBuilder {
         let mut parsed_entries: Vec<ParsedEntry> = Vec::new();
         let catalog_started = web_time::Instant::now();
         enum CatalogFailure {
-            MissingOffset,
             NegativeOffset(i64),
             RecordType,
         }
         type CatalogResult =
             std::result::Result<(u64, usize, i16, i16), (u64, Option<u64>, CatalogFailure)>;
-        let catalog_results: Vec<CatalogResult> = filter_map_slice(&handles, |&handle| {
-            let Some(offset) = self.obj_reader.offset_for(handle) else {
-                return Some(Err((handle, None, CatalogFailure::MissingOffset)));
-            };
+        let catalog_results: Vec<CatalogResult> = map_slice(handles, |&(handle, offset)| {
             if offset < 0 {
-                return Some(Err((handle, None, CatalogFailure::NegativeOffset(offset))));
+                return Err((handle, None, CatalogFailure::NegativeOffset(offset)));
             }
             let source_offset = offset as usize;
             let raw = match self.obj_reader.type_code_at(source_offset) {
                 Ok(raw) => raw,
                 Err(_error) => {
-                    return Some(Err((
+                    return Err((
                         handle,
                         Some(source_offset as u64),
                         CatalogFailure::RecordType,
-                    )));
+                    ));
                 }
             };
-            Some(Ok((
+            Ok((
                 handle,
                 source_offset,
                 raw,
                 Self::resolve_type_code(raw, &class_map),
-            )))
+            ))
         });
         let mut record_catalog = Vec::with_capacity(catalog_results.len());
         let mut skipped_catalog = 0usize;
@@ -1255,9 +1251,6 @@ impl DwgDocumentBuilder {
                 Err((handle, source_offset, failure)) => {
                     skipped_catalog = skipped_catalog.saturating_add(1);
                     let message = match failure {
-                        CatalogFailure::MissingOffset => {
-                            format!("No source offset for handle {handle:#X}")
-                        }
                         CatalogFailure::NegativeOffset(offset) => {
                             format!("Negative source offset {offset} for handle {handle:#X}")
                         }
@@ -3171,7 +3164,7 @@ impl DwgDocumentBuilder {
 
         // Ensure allocations made by the repair steps start above every source
         // record, even when the file's HANDSEED was stale.
-        let max_from_reader = handles.iter().max().copied().unwrap_or(0);
+        let max_from_reader = last_handle;
         if max_from_reader + 1 > document.header.handle_seed {
             document.header.handle_seed = max_from_reader + 1;
         }
