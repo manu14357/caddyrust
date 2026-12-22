@@ -1,6 +1,6 @@
 [package]
 name = "caddyrust"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 authors = ["Manohar Choppa"]
 description = "Pure Rust library for reading, writing and displaying DWG and DXF drawings."
@@ -15,7 +15,8 @@ exclude = [".github", ".gitattributes", ".gitignore"]
 features = ["render", "import", "serde"]
 
 [features]
-default = ["parallel", "serde", "import", "render", "gpu", "export"]
+default = ["parallel", "serde"]
+all = ["parallel", "serde", "import", "render", "gpu", "export"]
 parallel = ["dep:rayon"]
 serde = ["dep:serde", "bitflags/serde", "indexmap/serde"]
 import = ["dep:quick-xml", "dep:serde_json"]
