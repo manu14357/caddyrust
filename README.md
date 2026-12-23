@@ -24,8 +24,14 @@ natively or in the browser as WebAssembly.
 
 ## Quick start
 
+By default caddyrust includes only I/O and serialization — the smallest useful
+set. Add heavier features only when you need them.
+
 ```bash
-cargo add caddyrust
+cargo add caddyrust                              # read/write DWG and DXF
+cargo add caddyrust --features render            # + display compiler (no GPU)
+cargo add caddyrust --features render,gpu        # + wgpu offscreen renderer
+cargo add caddyrust --features all               # everything
 ```
 
 ```rust
@@ -66,21 +72,24 @@ gives polylines only, without the exact curves.
 
 ## Cargo features
 
-| Feature | Default | Adds |
-| --- | --- | --- |
-| `parallel` | Yes | Rayon parallelism for native DWG reading and writing |
-| `serde` | Yes | `Serialize` and `Deserialize` for document types |
-| `import` | Yes | STL, COLLADA, OBJ, glTF/GLB and FBX importers |
-| `render` | Yes | Display compiler (`render::compile`); needs no GPU |
-| `gpu` | Yes | wgpu renderer on top of the display compiler; enables `render` |
-| `export` | Yes | GLB export of 3D solids and meshes; enables `render` |
+| Feature | Default | Adds | Extra crates |
+| --- | --- | --- | ---: |
+| `parallel` | **Yes** | Rayon parallelism for native DWG reading and writing | ~6 |
+| `serde` | **Yes** | `Serialize` and `Deserialize` for document types | ~3 |
+| `import` | No | STL, COLLADA, OBJ, glTF/GLB and FBX importers | ~4 |
+| `render` | No | Display compiler (`render::compile`); needs no GPU | ~30 |
+| `gpu` | No | wgpu renderer on top of the display compiler; enables `render` | ~90 |
+| `export` | No | GLB export of 3D solids and meshes; enables `render` | ~3 |
+| `all` | No | Shorthand for every feature above | ~100 |
 
-All features are on by default. For a smaller and faster build, turn them off and
-name only the ones you need; an empty list reads and writes DWG and DXF.
+Only `parallel` and `serde` are on by default, so `cargo add caddyrust` pulls
+~46 crates and compiles in under a minute. The `gpu` feature alone adds ~90
+crates (including wgpu, naga and the platform GPU backends) and can triple the
+build time, so enable it only when you need offscreen rendering.
 
 ```toml
 [dependencies]
-caddyrust = { version = "0.2", default-features = false, features = ["render"] }
+caddyrust = { version = "0.2", features = ["render"] }
 ```
 
 Without `parallel`, a drawing is read on the calling thread and Rayon is left
